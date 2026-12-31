@@ -35,3 +35,7 @@ Standardized tax terminology across Switzerland's national official languages an
 | **Flat-Rate Deduction** | Pauschalabzug | Déduction forfaitaire | Deduzione forfettaria | Flat-Rate Deduction |
 | **Marriage Penalty** | Heiratsstrafe | Pénalité de mariage | Penalità fiscale sul matrimonio | Marriage Tax Penalty |
 | **Tax Assessment** | Steuerveranlagung | Taxation | Tassazione | Tax Assessment Order |
+| **Securities Inventory** | Wertschriftenverzeichnis | État des titres | Elenco dei titoli | Securities Inventory |
+| **Foreign Tax Credit (DA-1)** | Formular DA-1 (Pauschalierte Steueranrechnung) | Formulaire DA-1 (Imputation forfaitaire d'impôt) | Modulo DA-1 (Computo globale d'imposta) | Form DA-1 (Tax Credit / US Withholding Reclaim) |
+| **Electronic Tax Statement** | eSteuerauszug (eCH-0196) | Relevé fiscal électronique (eCH-0196) | Estratto fiscale elettronico (eCH-0196) | Electronic Tax Statement (eCH-0196) |
+

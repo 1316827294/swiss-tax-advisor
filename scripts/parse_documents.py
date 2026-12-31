@@ -15,8 +15,11 @@ import sys
 import os
 import re
 import json
+import csv
 import subprocess
 import argparse
+from hashlib import sha256
+from pathlib import Path
 from datetime import date
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -78,7 +81,9 @@ def _clean_chf(val_str: str) -> Optional[float]:
     """Parse Swiss CHF numbers, e.g. 110'000.00, 110’000, 110000.50, 7`258."""
     if not val_str:
         return None
-    s = val_str.replace("'", "").replace("’", "").replace("`", "").replace(" ", "").strip()
+    s = re.sub(r"['’`\s]", "", val_str)
+    if "," in s and "." not in s:
+        s = s.replace(",", ".")
     try:
         return float(s)
     except ValueError:
@@ -88,7 +93,7 @@ def _clean_chf(val_str: str) -> Optional[float]:
 def parse_lohnausweis(text: str) -> Dict[str, Any]:
     """
     Parses Swiss Lohnausweis (Salary Certificate / Certificat de salaire).
-    Matches official Box numbers (Ziffer 1, Ziffer 9, Ziffer 11, Ziffer 13, Ziffer 15).
+    Matches official box numbers, including salary withholding in box 12.
     """
     data = {}
     
@@ -106,6 +111,24 @@ def parse_lohnausweis(text: str) -> Dict[str, Any]:
         val = _clean_chf(m_bvg.group(1))
         if val:
             data["pillar2_bvg_chf"] = val
+
+    if re.search(r"\b(?:Lohnausweis|Certificat de salaire|Certificato di salario)\b", text, re.I):
+        net_salary = re.search(
+            r"^\s*11\.?\s+(?:Nettolohn|Salaire net|Salario netto)[^\d\n-]*([0-9][0-9'’` .,]*)",
+            text, re.I | re.M,
+        )
+        if net_salary:
+            net = _clean_chf(net_salary.group(1).strip())
+            if net is not None and net >= 0:
+                data["net_salary_chf"] = net
+        withholding = re.search(
+            r"^\s*12\.?\s+(?:Quellensteuer(?:abzug)?|Retenue de l.impôt à la source|Trattenuta d.imposta alla fonte)[^\d\n-]*(-?[0-9][0-9'’` .,]*)",
+            text, re.I | re.M,
+        )
+        if withholding:
+            amount = _clean_chf(withholding.group(1).strip())
+            if amount is not None and amount >= 0:
+                data["salary_withholding_chf"] = amount
 
     # 3. Box 13.1 / G: Canteen (Kantine / Repas à la cantine)
     if re.search(r'(?:13\.1|13\s*G|Kantine|canteen|repas\s*de\s*midi|Verbilligte\s*Verpflegung)', text, re.IGNORECASE):
@@ -125,7 +148,7 @@ def parse_lohnausweis(text: str) -> Dict[str, Any]:
 
     return data
 
-def parse_pillar_3a(text: str) -> Dict[str, Any]:
+def parse_pillar_3a(text: str, *, allow_legacy_amount_fallback: bool = True) -> Dict[str, Any]:
     """Parses Pillar 3a annual contribution statement (Bescheinigung Säule 3a)."""
     data = {}
     is_3a = bool(re.search(r'(?:S(?:ä|ae)ule\s*3a|Pillar\s*3a|3e\s*pilier\s*A|Vorsorgekonto\s*3a)', text, re.IGNORECASE))
@@ -136,9 +159,9 @@ def parse_pillar_3a(text: str) -> Dict[str, Any]:
     m_amt = re.search(r'(?:Einzahlung|Betrag|Contribution|Montant|Total)[\s\:\.A-Za-z]+([0-9\'’`\s]{3,8}(?:\.[0-9]{2})?)', text, re.IGNORECASE)
     if m_amt:
         val = _clean_chf(m_amt.group(1))
-        if val and 100 <= val <= 36288:
+        if val is not None and val >= 0:
             data["pillar3a_amount_chf"] = val
-    elif "7'258" in text or "7258" in text:
+    elif allow_legacy_amount_fallback and ("7'258" in text or "7258" in text):
         data["pillar3a_amount_chf"] = 7258.0
 
     return data
@@ -158,13 +181,163 @@ def parse_bank_statement(text: str) -> Dict[str, Any]:
 
     return data
 
+def parse_ibkr_csv(text: str, usd_chf_rate: float = 0.90) -> Dict[str, Any]:
+    """
+    Structured parser for Interactive Brokers (IBKR) Activity Statement CSV.
+    Extracts:
+      1. Account ID (e.g. U1234567) and Base Currency
+      2. Open Positions per 31.12 (Symbol, ISIN, Quantity, Close Price, Market Value)
+      3. Dividends (Gross Dividend Income)
+      4. US Withholding Tax (15% eligible for Swiss Formular DA-1 credit)
+      5. Fees (Custody / Market Data / Account Fees deductible under Art. 32 DBG)
+    """
+    if "Open Positions" not in text and "Statement,Data,Account Information" not in text and "Interactive Brokers" not in text:
+        return {}
+
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    reader = csv.reader(lines)
+    
+    account_id = "IBKR_ACCOUNT"
+    base_currency = "USD"
+    positions = []
+    total_val_usd = 0.0
+    total_div_usd = 0.0
+    total_us_tax_usd = 0.0
+    total_fees_usd = 0.0
+
+    header_indices: Dict[str, Dict[str, int]] = {}
+
+    for row in reader:
+        if not row:
+            continue
+        sec = row[0].strip()
+        rec_type = row[1].strip() if len(row) > 1 else ""
+
+        # Account Info
+        if sec == "Statement" and rec_type == "Data":
+            if len(row) >= 5 and row[2].strip() == "Account Information":
+                key = row[3].strip()
+                val = row[4].strip()
+                if key == "Account":
+                    account_id = val
+                elif key == "Base Currency":
+                    base_currency = val
+
+        # Open Positions Header
+        elif sec == "Open Positions" and rec_type == "Header":
+            header_indices["Open Positions"] = {col.strip(): idx for idx, col in enumerate(row)}
+
+        # Open Positions Data
+        elif sec == "Open Positions" and rec_type == "Data":
+            cols = header_indices.get("Open Positions", {})
+            try:
+                sym_idx = cols.get("Symbol")
+                desc_idx = cols.get("Description")
+                qty_idx = cols.get("Quantity")
+                price_idx = cols.get("Close Price")
+                val_idx = cols.get("Value")
+                curr_idx = cols.get("Currency")
+
+                symbol = row[sym_idx] if sym_idx is not None and sym_idx < len(row) else ""
+                desc = row[desc_idx] if desc_idx is not None and desc_idx < len(row) else symbol
+                qty_str = row[qty_idx] if qty_idx is not None and qty_idx < len(row) else "0"
+                price_str = row[price_idx] if price_idx is not None and price_idx < len(row) else "0"
+                val_str = row[val_idx] if val_idx is not None and val_idx < len(row) else "0"
+                curr = row[curr_idx] if curr_idx is not None and curr_idx < len(row) else base_currency
+
+                # Fallback column heuristics if header column names varied
+                if not symbol and len(row) >= 13:
+                    symbol = row[5]
+                    desc = row[6]
+                    qty_str = row[7]
+                    price_str = row[11]
+                    val_str = row[12]
+
+                qty = float(qty_str.replace(",", "").replace("'", "").strip() or 0)
+                price = float(price_str.replace(",", "").replace("'", "").strip() or 0)
+                val = float(val_str.replace(",", "").replace("'", "").strip() or 0)
+
+                if symbol and qty > 0 and val > 0:
+                    isin_m = re.search(r'([A-Z]{2}[A-Z0-9]{9}[0-9])', desc)
+                    isin = isin_m.group(1) if isin_m else f"US_{symbol}"
+                    pos_val_chf = round(val * usd_chf_rate, 2)
+                    positions.append({
+                        "symbol": symbol,
+                        "name": desc,
+                        "isin": isin,
+                        "currency": curr,
+                        "quantity": qty,
+                        "close_price": price,
+                        "value_usd": val,
+                        "value_chf": pos_val_chf,
+                    })
+                    total_val_usd += val
+            except Exception:
+                pass
+
+        # Dividends
+        elif sec == "Dividends" and rec_type == "Data":
+            try:
+                amt_str = row[-1]
+                amt = float(amt_str.replace(",", "").replace("'", "").strip() or 0)
+                if amt > 0:
+                    total_div_usd += amt
+            except Exception:
+                pass
+
+        # Withholding Tax
+        elif sec == "Withholding Tax" and rec_type == "Data":
+            try:
+                amt_str = row[-1]
+                amt = abs(float(amt_str.replace(",", "").replace("'", "").strip() or 0))
+                total_us_tax_usd += amt
+            except Exception:
+                pass
+
+        # Fees
+        elif sec == "Fees" and rec_type == "Data":
+            try:
+                amt_str = row[-1]
+                amt = abs(float(amt_str.replace(",", "").replace("'", "").strip() or 0))
+                total_fees_usd += amt
+            except Exception:
+                pass
+
+    if not positions and total_div_usd == 0 and total_val_usd == 0:
+        return {}
+
+    total_val_chf = round(total_val_usd * usd_chf_rate, 2)
+    total_div_chf = round(total_div_usd * usd_chf_rate, 2)
+    total_us_tax_chf = round(total_us_tax_usd * usd_chf_rate, 2)
+    total_fees_chf = round(total_fees_usd * usd_chf_rate, 2)
+
+    return {
+        "is_ibkr": True,
+        "broker": "Interactive Brokers (IBKR)",
+        "account_id": account_id,
+        "base_currency": base_currency,
+        "usd_chf_rate": usd_chf_rate,
+        "securities_value_chf": total_val_chf,
+        "dividend_income_chf": total_div_chf,
+        "us_withholding_tax_chf": total_us_tax_chf,
+        "da1_tax_credit_chf": total_us_tax_chf,
+        "depotgebuehren_chf": total_fees_chf,
+        "positions": positions,
+        "positions_count": len(positions)
+    }
+
 def parse_broker_statement(text: str) -> Dict[str, Any]:
     """
-    Parses Swiss/International Broker Statements (eSteuerausweis / Depotauszug).
+    Parses Swiss/International Broker Statements (eSteuerausweis / Depotauszug / IBKR CSV).
     Supports Swissquote, IBKR (Interactive Brokers), UBS, Degiro, Saxo Bank.
     Extracts 31.12 portfolio market value, gross dividends, US withholding tax (for DA-1),
     and custody fees (Wertschriftenverwaltungskosten / Depotgebühren).
     """
+    # 1. Try structured IBKR CSV parser first
+    ibkr = parse_ibkr_csv(text)
+    if ibkr:
+        return ibkr
+
     data = {}
     is_broker = bool(re.search(
         r'(?:eSteuerausweis|Steuerausweis|Depotauszug|Depotbestand|Wertschriftenverzeichnis|'
@@ -351,6 +524,146 @@ def parse_crypto_statement(text: str) -> Dict[str, Any]:
 
 CARRYOVERS_PATH = os.path.join(ROOT_DIR, "user", "carryovers.json")
 
+
+def document_tax_years(text: str, filename: str) -> set[int]:
+    """Prefer the tax period on the document over a year in its filename."""
+    declared = re.findall(
+        r"\b(?:Steuerjahr|Steuerperiode|tax\s+(?:year|report)|année\s+fiscale|"
+        r"Lohnausweis|Certificat de salaire|Certificato di salario|S(?:ä|ae)ule\s*3a|"
+        r"eSteuerausweis|Pensionskassenausweis|Jahr\s*/\s*Année(?:\s*/\s*Anno)?)\s*[:(\-]?\s*(20\d{2})\b",
+        text, re.I,
+    )
+    if declared:
+        return {int(year) for year in declared}
+    dated = re.findall(
+        r"(?:\b31[./]12[./]|\b(?:bis|to|au)\s+\d{1,2}[./]\d{1,2}[./])"
+        r"(20\d{2})\b|\b(20\d{2})-12-31\b", text, re.I
+    )
+    if dated:
+        return {int(first or second) for first, second in dated}
+    return {int(year) for year in re.findall(r"(?<!\d)20\d{2}(?!\d)", filename)}
+
+
+JOINT_MEMBERS = ("primary", "spouse")
+JOINT_AMOUNTS = ("net_salary_chf", "pillar_3a_chf", "salary_withholding_chf")
+
+
+def _joint_document_period(text: str) -> tuple[set[int], str | None]:
+    if re.search(r"\b(?:Lohnausweis|Certificat de salaire|Certificato di salario)\b", text, re.I):
+        return document_tax_years(text, ""), "salary"
+    if re.search(r"Jahresabschluss|Geschäftsabschluss|Erfolgsrechnung|comptes? annuels?|conto economico", text, re.I):
+        closing = re.findall(r"\b(?:Abschluss\s+(?:per|zum)|clôture\s+au|chiusura\s+al|bis|au|al)\s+"
+                             r"(?:\d{1,2}[./]\d{1,2}[./](20\d{2})|(20\d{2})-\d{2}-\d{2})\b", text, re.I)
+        return ({int(first or second) for first, second in closing} or document_tax_years(text, ""),
+                "business_accounts")
+    if re.search(r"\b(?:AHV|AVS)[-/ ](?:Beiträge|Beitrags|cotisations)|Ausgleichskasse|caisse de compensation", text, re.I):
+        years = re.findall(r"\b(?:Beitragsjahr|Beitragsperiode|Abrechnungsjahr|année de cotisation|anno contributivo)\s*:?\s*(20\d{2})\b",
+                           text, re.I)
+        return {int(year) for year in years} or document_tax_years(text, ""), "ahv"
+    return document_tax_years(text, ""), None
+
+
+def scan_joint_documents(target_year: int) -> Dict[str, Any]:
+    """Read the joint filing inbox and produce suggestions without changing confirmed data."""
+    if target_year != 2027:
+        raise ValueError("Joint filing is currently supported for tax year 2027")
+    year_dir = Path(DOCS_DIR) / str(target_year)
+    folders = [(person, year_dir / person, person, True) for person in (*JOINT_MEMBERS, "shared")]
+    evidence, suggested = _scan_activity_documents(target_year, folders, JOINT_MEMBERS)
+    token = sha256(json.dumps(evidence, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return {"tax_year": target_year, "suggested": suggested, "evidence": evidence, "review_token": token}
+
+
+def scan_personal_documents(target_year: int) -> Dict[str, Any]:
+    """Review the personal annual inbox and dated legacy files without changing annual data."""
+    if target_year != 2027:
+        raise ValueError("Personal activity filing is currently supported for tax year 2027")
+    root = Path(DOCS_DIR)
+    folders = [("personal", root / str(target_year), str(target_year), True),
+               ("personal", root, "", False)]
+    evidence, suggested = _scan_activity_documents(target_year, folders, ("personal",))
+    payload = {"scope": "personal", "tax_year": target_year, "evidence": evidence}
+    token = sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return {**payload, "suggested": suggested["personal"], "review_token": token}
+
+
+def _scan_activity_documents(target_year, folders, people):
+    evidence = []
+    originals = {}
+    for person, archive, prefix, trusted_folder in folders:
+        if not archive.is_dir() or archive.is_symlink() or archive.parent.is_symlink():
+            continue
+        for path in sorted(archive.iterdir()):
+            if not path.is_file() or path.is_symlink() or path.name.startswith(".") or path.name == "README.md":
+                continue
+            name = f"{prefix}/{path.name}" if prefix else path.name
+            item = {"person": person, "file": name, "status": "unreadable"}
+            evidence.append(item)
+            try:
+                item["sha256"] = sha256(path.read_bytes()).hexdigest()
+                raw = extract_text_from_file(str(path))
+            except OSError:
+                continue
+            if not raw.strip():
+                continue
+            years, evidence_kind = _joint_document_period(raw)
+            if years and years != {target_year}:
+                item.update(status="wrong_year", detected_tax_years=sorted(years))
+                continue
+            filename_years = document_tax_years("", path.name) if person == "personal" and not years else set()
+            if not years and (not trusted_folder or (filename_years and filename_years != {target_year})):
+                item["status"] = "unverified_year"
+                continue
+            item["year_source"] = "document" if years else "archive_folder"
+            signature = sha256(" ".join(raw.casefold().split()).encode("utf-8")).hexdigest()
+            candidates = originals.setdefault(signature, [])
+            candidates.append(item)
+            if len(candidates) > 1:
+                if any(candidate["person"] != person for candidate in candidates):
+                    for candidate in candidates:
+                        candidate["status"] = "owner_conflict"
+                else:
+                    item["status"] = "duplicate"
+                continue
+            if evidence_kind == "salary":
+                salary = parse_lohnausweis(raw)
+                item.update(
+                    status="parsed", kind="salary", employer=salary.get("employer_name", ""),
+                    amounts={key: salary[key] for key in JOINT_AMOUNTS if key in salary},
+                )
+            elif evidence_kind:
+                item.update(status="manual_evidence", kind=evidence_kind)
+            elif re.search(r"S(?:ä|ae)ule\s*3a|Pillar\s*3a|pilier\s*A|Vorsorgekonto\s*3a|pilastro\s*3a", raw, re.I):
+                amount = parse_pillar_3a(raw, allow_legacy_amount_fallback=False).get("pillar3a_amount_chf")
+                catch_up = re.search(r"nachträg|nachtraeg|Beitragslücke|rachat|riscatto|catch.up", raw, re.I)
+                item.update(kind="pillar_3a", status="review" if catch_up or amount is None else "parsed")
+                if item["status"] == "parsed":
+                    item["amounts"] = {"pillar_3a_chf": amount}
+            else:
+                item["status"] = "manual_evidence"
+            if person == "shared" and "kind" in item:
+                item["status"] = "owner_conflict"
+
+    suggested = {}
+    for person in people:
+        items = [item for item in evidence if item["person"] == person]
+        salary_items = [item for item in items if item["status"] == "parsed" and item.get("kind") == "salary"]
+        employers = [item["employer"].strip().casefold() for item in salary_items]
+        if len(employers) > 1 and ("" in employers or len(set(employers)) < len(employers)):
+            for item in salary_items:
+                item["status"] = "review"
+        totals = {}
+        for key in JOINT_AMOUNTS:
+            kind = "pillar_3a" if key == "pillar_3a_chf" else "salary"
+            relevant = [item for item in items if item.get("kind") == kind and item["status"] != "duplicate"]
+            if relevant and all(item["status"] == "parsed" and key in item.get("amounts", {}) for item in relevant):
+                totals[key] = sum(round(item["amounts"][key] * 100) for item in relevant) / 100
+            else:
+                totals[key] = None
+        suggested[person] = totals
+
+    return evidence, suggested
+
 # ── Master Scanner ─────────────────────────────────────────────────────────────
 def scan_documents_folder(target_year: int) -> Dict[str, Any]:
     """Scans ./documents/ and auto-fills user tax profile."""
@@ -389,7 +702,13 @@ def scan_documents_folder(target_year: int) -> Dict[str, Any]:
         except Exception:
             pass
 
-    files = [f for f in os.listdir(DOCS_DIR) if not f.startswith(".") and f != "README.md"]
+    files = [
+        (DOCS_DIR, f) for f in sorted(os.listdir(DOCS_DIR))
+        if not f.startswith(".") and f != "README.md" and os.path.isfile(os.path.join(DOCS_DIR, f))
+    ]
+    year_dir = os.path.join(DOCS_DIR, str(target_year))
+    if os.path.isdir(year_dir):
+        files.extend((year_dir, f) for f in sorted(os.listdir(year_dir)) if not f.startswith("."))
     if not files and extracted_summary["energy_carryover_applied_chf"] == 0:
         return {
             "status": "SUCCESS",
@@ -402,8 +721,12 @@ def scan_documents_folder(target_year: int) -> Dict[str, Any]:
 
     processed_files = []
 
-    for fname in files:
-        fpath = os.path.join(DOCS_DIR, fname)
+    skipped_files = []
+    salary_certificates = set()
+    salary_by_employer = {}
+    conflicted_salary_files = []
+    for folder, fname in files:
+        fpath = os.path.join(folder, fname)
         if not os.path.isfile(fpath):
             continue
 
@@ -411,10 +734,32 @@ def scan_documents_folder(target_year: int) -> Dict[str, Any]:
         if not raw_text.strip():
             continue
 
+        content_years = document_tax_years(raw_text, "")
+        years = content_years or (document_tax_years("", fname) if target_year <= 2026 else set())
+        if (years and years != {target_year}) or (not years and folder == DOCS_DIR and target_year >= 2027):
+            skipped_files.append({"filename": fname, "detected_tax_years": sorted(years)})
+            continue
+
         file_findings = []
 
         # 1. Check Lohnausweis
         lw = parse_lohnausweis(raw_text)
+        trusted_salary_year = content_years == {target_year} or folder == year_dir
+        if trusted_salary_year and ("salary_withholding_chf" in lw or "net_salary_chf" in lw):
+            signature = " ".join(raw_text.casefold().split())
+            if signature not in salary_certificates:
+                salary_certificates.add(signature)
+                employer = " ".join(lw.get("employer_name", "").casefold().split())
+                if employer in salary_by_employer:
+                    conflicted_salary_files.extend([salary_by_employer[employer][0], fname])
+                else:
+                    salary_by_employer[employer] = (fname, lw)
+                if "salary_withholding_chf" in lw:
+                    file_findings.append(f"Salary withholding (Lohnausweis 12): CHF {lw['salary_withholding_chf']:,.2f}")
+                if "net_salary_chf" in lw:
+                    file_findings.append(f"Net salary (Lohnausweis 11): CHF {lw['net_salary_chf']:,.2f}")
+        elif "salary_withholding_chf" in lw:
+            conflicted_salary_files.append(fname)
         if lw:
             if "gross_income_chf" in lw and not extracted_summary["gross_income_chf"]:
                 extracted_summary["gross_income_chf"] = lw["gross_income_chf"]
@@ -455,6 +800,9 @@ def scan_documents_folder(target_year: int) -> Dict[str, Any]:
             if "depotgebuehren_chf" in broker:
                 extracted_summary["depotgebuehren_chf"] = (extracted_summary["depotgebuehren_chf"] or 0.0) + broker["depotgebuehren_chf"]
                 file_findings.append(f"Custody fees (Deductible): CHF {broker['depotgebuehren_chf']:,.2f}")
+            if "positions" in broker:
+                extracted_summary["securities_details"] = broker
+                file_findings.append(f"IBKR Positions: {len(broker['positions'])} holdings identified for Wertschriftenverzeichnis")
 
         # 5. Check Renovation & Property Maintenance Bills
         reno = parse_renovation_invoice(raw_text)
@@ -501,8 +849,24 @@ def scan_documents_folder(target_year: int) -> Dict[str, Any]:
 
     # Auto-persist into ./user/tax_{target_year}.json via user_profile module
     auto_filled_patch = {"income": {}, "deductions": {}, "wealth": {}}
+    if len(salary_by_employer) > 1 and "" in salary_by_employer:
+        conflicted_salary_files.extend(fname for fname, _ in salary_by_employer.values())
+    verified_certificates = [certificate for _, certificate in salary_by_employer.values()]
+    paid_amounts = [row["salary_withholding_chf"] for row in verified_certificates if "salary_withholding_chf" in row]
+    if user_profile and (paid_amounts or conflicted_salary_files):
+        existing_payment = user_profile.cmd_get("tax", target_year).get("payments", {})
+        if existing_payment.get("salary_withholding_chf") is None or existing_payment.get("salary_withholding_source") == "certificate_scan":
+            paid = None if conflicted_salary_files else sum(round(amount * 100) for amount in paid_amounts) / 100
+            auto_filled_patch["payments"] = {
+                "salary_withholding_chf": paid, "salary_withholding_source": "certificate_scan",
+            }
+            extracted_summary["salary_withholding_chf"] = paid
     if extracted_summary["gross_income_chf"]:
         auto_filled_patch["income"]["gross_chf"] = extracted_summary["gross_income_chf"]
+    if verified_certificates and not conflicted_salary_files and all("net_salary_chf" in row for row in verified_certificates):
+        net_salary = sum(round(row["net_salary_chf"] * 100) for row in verified_certificates) / 100
+        auto_filled_patch["income"]["net_salary_chf"] = net_salary
+        extracted_summary["net_salary_chf"] = net_salary
     if extracted_summary["crypto_staking_income_chf"]:
         auto_filled_patch["income"]["staking_yield_chf"] = extracted_summary["crypto_staking_income_chf"]
     if extracted_summary["pillar3a_chf"]:
@@ -513,6 +877,8 @@ def scan_documents_folder(target_year: int) -> Dict[str, Any]:
         auto_filled_patch["wealth"]["bank_balance_31dec_chf"] = extracted_summary["bank_balance_chf"]
     if extracted_summary["securities_value_chf"] is not None:
         auto_filled_patch["wealth"]["securities_crypto_chf"] = extracted_summary["securities_value_chf"]
+    if extracted_summary.get("securities_details"):
+        auto_filled_patch["wealth"]["securities_details"] = extracted_summary["securities_details"]
     if extracted_summary["depotgebuehren_chf"] is not None:
         auto_filled_patch["deductions"]["depotgebuehren_chf"] = extracted_summary["depotgebuehren_chf"]
     if extracted_summary["property_maintenance_chf"] > 0:
@@ -529,6 +895,8 @@ def scan_documents_folder(target_year: int) -> Dict[str, Any]:
         "status": "SUCCESS",
         "documents_found": len(files),
         "processed_files": processed_files,
+        "skipped_files": skipped_files,
+        "salary_certificates_need_review": sorted(set(conflicted_salary_files)),
         "extracted_summary": extracted_summary,
         "auto_persisted_to_tax_data": persisted,
         "suggested_greeting_zh": _generate_greeting_zh(extracted_summary, processed_files),
@@ -598,6 +966,10 @@ def main():
 
     p_scan = sub.add_parser("scan", help="Scan ./documents/ and auto-fill tax profile")
     p_scan.add_argument("year", nargs="?", type=int, default=date.today().year)
+    p_joint = sub.add_parser("scan-joint", help="Review source documents for a joint filing")
+    p_joint.add_argument("year", type=int, choices=[2027])
+    p_personal = sub.add_parser("scan-personal", help="Review source documents for a personal activity filing")
+    p_personal.add_argument("year", type=int, choices=[2027])
 
     p_parse = sub.add_parser("parse-file", help="Parse a specific file")
     p_parse.add_argument("file_path")
@@ -607,6 +979,10 @@ def main():
 
     if args.cmd == "scan":
         res = scan_documents_folder(args.year)
+    elif args.cmd == "scan-joint":
+        res = scan_joint_documents(args.year)
+    elif args.cmd == "scan-personal":
+        res = scan_personal_documents(args.year)
     elif args.cmd == "parse-file":
         txt = extract_text_from_file(args.file_path)
         res = {

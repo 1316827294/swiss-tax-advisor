@@ -19,8 +19,13 @@ import sys
 import json
 import os
 import argparse
+import math
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
+
+from joint_activities import amount as _joint_amount
 
 # Import tax engine for live dashboard
 try:
@@ -47,6 +52,200 @@ def tax_data_path(year: int) -> str:
 
 def report_dir(year: int) -> str:
     return os.path.join(REPORTS_DIR, str(year))
+
+
+def joint_tax_data_path(year: int) -> Path:
+    return Path(USER_DIR) / f"joint_tax_{year}.json"
+
+
+def personal_activity_path(year: int) -> Path:
+    return Path(USER_DIR) / f"personal_activities_{year}.json"
+
+
+def _review_filing_member(data: Dict, suggested: Dict, person: str, year: int, evidence: list) -> Dict:
+    from joint_activities import review_activities
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Review and confirm both people, including {person}")
+    if "activities" in data:
+        member = review_activities(data, person, year, evidence)
+    else:
+        member = _review_legacy_joint_member(data, person)
+    member["other_income_chf"] = _joint_amount(data.get("other_income_chf", 0), f"{person}.other_income_chf")
+    for key in ("federal_work_expenses_chf", "bern_work_expenses_chf", "local_work_expenses_chf"):
+        if key in data:
+            member[key] = _joint_amount(data[key], f"{person}.{key}")
+            if member[key] and ("activities" in member or key == "local_work_expenses_chf") and not member["net_salary_chf"]:
+                raise ValueError(f"{person}.{key} requires salary income. Include business costs in the accounts")
+    notes = data.get("review_notes", "")
+    if not isinstance(notes, str):
+        raise ValueError(f"{person}.review_notes must be text")
+    differences = [key for key, value in suggested.items()
+                   if value is not None and member.get(key) != value]
+    if differences and not notes.strip():
+        raise ValueError(f"Explain differences from the scanned evidence in {person}.review_notes")
+    member["review_notes"] = notes.strip()
+    return member
+
+
+def _review_legacy_joint_member(data: Dict, person: str) -> Dict:
+    member = {key: _joint_amount(data.get(key), f"{person}.{key}") for key in ("net_salary_chf", "pillar_3a_chf")}
+    if "salary_withholding_chf" not in data:
+        raise ValueError(f"Confirm {person}.salary_withholding_chf as an amount, zero, or null")
+    paid = data["salary_withholding_chf"]
+    member["salary_withholding_chf"] = None if paid is None else _joint_amount(paid, f"{person}.salary_withholding_chf")
+    member["self_employment_income_chf"] = _joint_amount(
+        data.get("self_employment_income_chf", 0), f"{person}.self_employment_income_chf", signed=True)
+    if "net_earned_income_chf" in data:
+        member["net_earned_income_chf"] = _joint_amount(data["net_earned_income_chf"], f"{person}.net_earned_income_chf")
+    pension = data.get("has_pension_fund")
+    if member["pillar_3a_chf"] and type(pension) is not bool:
+        raise ValueError(f"Confirm {person}.has_pension_fund for the 3a limit")
+    if member["pillar_3a_chf"] and pension is False and "net_earned_income_chf" not in member:
+        raise ValueError(f"Confirm {person}.net_earned_income_chf for the 3a limit without a pension fund")
+    member["has_pension_fund"] = pension if type(pension) is bool else None
+    return member
+
+
+def _review_filing_metadata(year: int, data: Dict, review_token: str) -> Dict:
+    from joint_cantons import CANTONS, review_local_inputs
+
+    if data.get("canton") not in CANTONS:
+        raise ValueError("Confirm a Swiss canton for tax year 2027")
+    canton = data["canton"]
+    count = data.get("children_count")
+    if type(count) is not int or count < 0:
+        raise ValueError("children_count must be a nonnegative integer")
+    commune = data.get("commune", "Bern" if canton == "BE" else None)
+    if not isinstance(commune, str) or not commune.strip():
+        raise ValueError("commune must be a name")
+    district_rate = data.get("municipality_multiplier")
+    if (canton == "BE" and "confirmed_local_tax" not in data
+            and "estv_calculation" not in data
+            and district_rate is None and commune.strip().casefold() != "bern"):
+        raise ValueError("Confirm municipality_multiplier for the chosen municipality")
+    if district_rate is not None and (
+        type(district_rate) not in (int, float) or not math.isfinite(district_rate) or district_rate <= 0
+    ):
+        raise ValueError("municipality_multiplier must be a positive number")
+    return {
+        "tax_year": year, "canton": canton, "civil_status": data["civil_status"], "review_token": review_token,
+        "children_count": count, "commune": commune.strip(),
+        "net_wealth_chf": _joint_amount(data.get("net_wealth_chf"), "net_wealth_chf", signed=True),
+        "childcare_chf": _joint_amount(data.get("childcare_chf", 0), "childcare_chf"),
+        "insurance_premiums_chf": _joint_amount(data.get("insurance_premiums_chf", 0), "insurance_premiums_chf"),
+        "municipality_multiplier": district_rate,
+        **review_local_inputs(data, year),
+    }
+
+
+def confirm_joint_filing(year: int, data: Dict, review_token: str) -> Dict:
+    """Replace this tax year's joint review with the two explicitly confirmed sets of values."""
+    from parse_documents import JOINT_MEMBERS, scan_joint_documents
+
+    scan = scan_joint_documents(year)
+    if scan["review_token"] != review_token:
+        raise ValueError("Evidence changed after the scan. Review the current documents again")
+    if any(item["status"] == "owner_conflict" for item in scan["evidence"]):
+        raise ValueError("Resolve documents with an owner conflict before confirming the joint filing")
+    if not isinstance(data, dict) or data.get("civil_status") != "MARRIED":
+        raise ValueError("Confirm a married joint filing for tax year 2027")
+    snapshot = _review_filing_metadata(year, data, review_token)
+    for person in JOINT_MEMBERS:
+        snapshot[person] = _review_filing_member(data.get(person), scan["suggested"][person], person, year, scan["evidence"])
+    return _save_filing_review(joint_tax_data_path(year), snapshot)
+
+
+def _check_personal_salary_evidence(member: Dict, evidence: list) -> None:
+    salaries = {item["file"]: item for item in evidence if item.get("kind") == "salary"
+                and item["status"] in ("parsed", "review")}
+    competing = any(item["status"] == "review" for item in salaries.values())
+    if salaries and not any(activity["kind"] == "employment" for activity in member["activities"]):
+        if not member["review_notes"]:
+            raise ValueError("Explain the exclusion of the scanned salary certificates in review_notes")
+    accepted = {}
+    for job in member["activities"]:
+        if job["kind"] != "employment":
+            continue
+        certificates = [salaries[name] for name in job["evidence_files"] if name in salaries]
+        if salaries and not certificates:
+            raise ValueError("Link the accepted salary certificate to its activity")
+        if competing and not member["review_notes"]:
+            raise ValueError("Link the accepted salary certificates and explain their reconciliation in review_notes")
+        for item in certificates:
+            employer = " ".join(item["employer"].casefold().split())
+            periods = accepted.setdefault(employer, [])
+            if any(job["start"] <= end and start <= job["end"] for start, end in periods):
+                raise ValueError("Resolve overlapping salary certificates for the same employer before confirming")
+            periods.append((job["start"], job["end"]))
+
+
+def confirm_personal_filing(year: int, data: Dict, review_token: str) -> Dict:
+    """Save reviewed 2027 activities for an individual ordinary assessment."""
+    from parse_documents import scan_personal_documents
+
+    scan = scan_personal_documents(year)
+    if scan["review_token"] != review_token:
+        raise ValueError("Evidence changed after the scan. Review the current documents again")
+    if (not isinstance(data, dict) or "activities" not in data
+            or data.get("civil_status") not in ("SINGLE", "DIVORCED", "SEPARATED", "WIDOWED")):
+        raise ValueError("Confirm a separate personal filing with activities and the applicable civil_status")
+    snapshot = _review_filing_metadata(year, data, review_token)
+    member = _review_filing_member(data, scan["suggested"], "personal", year, scan["evidence"])
+    _check_personal_salary_evidence(member, scan["evidence"])
+    if (not member["review_notes"]
+            and any(item["status"] == "manual_evidence" and item.get("kind") == "business_accounts" for item in scan["evidence"])
+            and not any(activity["kind"] == "self_employment" for activity in member["activities"])):
+        raise ValueError("Explain the exclusion of the scanned business accounts in review_notes")
+    deductions = data.get("deductions_chf", {})
+    if not isinstance(deductions, dict) or set(deductions) - {"s1", "s2", "s7", "s8", "depotgebuehren"}:
+        raise ValueError("Confirm deductions_chf using s1, s2, s7, s8 or depotgebuehren; 3a comes from the activity review")
+    deductions = {key: _joint_amount(value, f"deductions_chf.{key}") for key, value in deductions.items()}
+    if not member["net_salary_chf"] and any(deductions.get(key) for key in ("s1", "s2")):
+        raise ValueError("Employment deductions require net salary. Include business costs in the accounts")
+    parent = data.get("parent_tariff", False)
+    if type(parent) is not bool or (parent and not snapshot["children_count"]):
+        raise ValueError("Confirm parent_tariff and the eligible children for a personal filing")
+    church_multiplier = data.get("church_multiplier")
+    if church_multiplier is not None and (
+        type(church_multiplier) not in (int, float) or not math.isfinite(church_multiplier) or church_multiplier < 0
+    ):
+        raise ValueError("church_multiplier must be a finite nonnegative factor")
+    snapshot.update(personal=member, deductions_chf=deductions, parent_tariff=parent, church_multiplier=church_multiplier)
+    return _save_filing_review(personal_activity_path(year), snapshot)
+
+
+def _save_filing_review(path: Path, snapshot: Dict) -> Dict:
+    _ensure_user_dir()
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+        temp_path = Path(temp.name)
+        try:
+            json.dump(snapshot, temp, indent=2, ensure_ascii=False)
+            temp.close()
+            os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+    return {"status": "confirmed", "tax_year": snapshot["tax_year"], "path": str(path)}
+
+
+def read_joint_filing(year: int) -> Dict:
+    return _read_filing_review(joint_tax_data_path(year), "joint")
+
+
+def read_personal_filing(year: int) -> Dict:
+    return _read_filing_review(personal_activity_path(year), "personal activity")
+
+
+def _read_filing_review(path: Path, label: str) -> Dict:
+    try:
+        review = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(review, dict):
+            raise ValueError("Invalid review")
+        return review
+    except FileNotFoundError:
+        raise ValueError(f"Review and confirm the {label} filing before export") from None
+    except (OSError, ValueError):
+        raise ValueError(f"The confirmed {label} filing could not be read") from None
 
 # ── Default Schemas ────────────────────────────────────────────────────────────
 def default_profile() -> Dict[str, Any]:
@@ -98,6 +297,7 @@ def default_tax_data(year: int) -> Dict[str, Any]:
         "_version": "2.1",
         "tax_year": year,
         "_updated": str(date.today()),
+        "payments": {"salary_withholding_chf": None},
         "income": {
             "gross_chf": None,
             "bonus_chf": 0,
@@ -375,6 +575,9 @@ def compute_live_tax_metrics(profile: Dict, tax: Dict, year: int) -> Optional[Di
     if s4: deductions["s4"] = s4
 
     try:
+        pension = tax.get("pension", {})
+        has_pension = pension.get("has_pension_fund", True)
+        net_earned = pension.get("net_earned_income_chf")
         cur_res = swiss_tax_math.calculate_swiss_tax(
             gross_income_chf=gross,
             canton=canton,
@@ -382,13 +585,17 @@ def compute_live_tax_metrics(profile: Dict, tax: Dict, year: int) -> Optional[Di
             civil_status=status,
             children_count=children,
             church_tax=church,
-            deductions=deductions
+            deductions=deductions,
+            tax_year=year,
+            salary_withholding_chf=_get_nested(tax, "payments.salary_withholding_chf") or 0,
+            has_pension_fund=has_pension,
+            net_earned_income_chf=net_earned,
         )
         cur_tax = cur_res.get("total_tax_chf", 0.0)
 
         # Potential savings if 3a is maxed out
         deductions_max_3a = dict(deductions)
-        deductions_max_3a["s4"] = 7258.0
+        deductions_max_3a["s4"] = swiss_tax_math.pillar_3a_limit_chf(year, has_pension, net_earned)
         max_3a_res = swiss_tax_math.calculate_swiss_tax(
             gross_income_chf=gross,
             canton=canton,
@@ -396,7 +603,10 @@ def compute_live_tax_metrics(profile: Dict, tax: Dict, year: int) -> Optional[Di
             civil_status=status,
             children_count=children,
             church_tax=church,
-            deductions=deductions_max_3a
+            deductions=deductions_max_3a,
+            tax_year=year,
+            has_pension_fund=has_pension,
+            net_earned_income_chf=net_earned,
         )
         max_3a_tax = max_3a_res.get("total_tax_chf", 0.0)
         savings = max(0.0, cur_tax - max_3a_tax)
@@ -405,6 +615,8 @@ def compute_live_tax_metrics(profile: Dict, tax: Dict, year: int) -> Optional[Di
             "has_estimate": True,
             "canton": canton,
             "estimated_total_tax_chf": cur_tax,
+            "salary_withholding_chf": cur_res["salary_withholding_chf"],
+            "settlement_balance_chf": cur_res["settlement_balance_chf"],
             "effective_tax_rate_pct": round((cur_tax / gross) * 100, 1),
             "pillar_3a_potential_savings_chf": savings,
             "dashboard_badge": f"💰 当前预估总税负: CHF {cur_tax:,.0f} | 3a填满预计立省: CHF {savings:,.0f}"
@@ -533,6 +745,13 @@ def cmd_set(resource: str, patch: Dict, year: Optional[int] = None) -> Dict:
     elif resource == "tax":
         path = tax_data_path(y)
         data = _load_json(path, lambda: default_tax_data(y))
+        payments = patch.get("payments", {})
+        if "salary_withholding_chf" in payments:
+            paid = payments["salary_withholding_chf"]
+            if paid is not None and (not isinstance(paid, (float, int)) or isinstance(paid, bool)
+                                     or not math.isfinite(paid) or paid < 0):
+                raise ValueError("Salary withholding must be a nonnegative CHF amount")
+            payments.setdefault("salary_withholding_source", "manual")
 
         # Commute heuristic with necessity and intra-city vs cross-city logic
         if "recurring" in patch and "commute_type" in patch["recurring"]:
@@ -639,6 +858,12 @@ def main():
     p_rep.add_argument("year", type=int)
     p_rep.add_argument("report_type")
     p_rep.add_argument("content")
+    for command, handler in (("confirm-joint", confirm_joint_filing), ("confirm-personal", confirm_personal_filing)):
+        review_parser = sub.add_parser(command, help="Save the reviewed filing values")
+        review_parser.add_argument("year", type=int, choices=[2027])
+        review_parser.add_argument("review_token")
+        review_parser.add_argument("json_data", help="Reviewed values as JSON, or - to read from stdin")
+        review_parser.set_defaults(review_handler=handler)
 
     args = parser.parse_args()
 
@@ -658,6 +883,12 @@ def main():
             result = cmd_set(args.resource, patch)
     elif args.cmd == "save-report":
         result = cmd_save_report(args.year, args.report_type, args.content)
+    elif args.cmd in ("confirm-joint", "confirm-personal"):
+        try:
+            data = json.load(sys.stdin) if args.json_data == "-" else json.loads(args.json_data)
+            result = args.review_handler(args.year, data, args.review_token)
+        except (ValueError, OSError) as err:
+            parser.error(str(err))
     else:
         parser.print_help()
         sys.exit(1)

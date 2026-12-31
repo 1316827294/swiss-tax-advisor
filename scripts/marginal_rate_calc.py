@@ -10,7 +10,7 @@ import json
 import argparse
 from typing import Dict, Any, Optional
 
-from swiss_tax_math import calculate_swiss_tax, STATUTORY_LIMITS_RAPPEN
+from swiss_tax_math import calculate_swiss_tax, pillar_3a_limit_chf
 
 def calculate_marginal_rate(
     annual_gross_income_chf: float,
@@ -19,7 +19,8 @@ def calculate_marginal_rate(
     civil_status: str = "SINGLE",
     children_count: int = 0,
     claimed_deduction_chf: float = 1000.0,
-    category: str = "GENERAL"
+    category: str = "GENERAL",
+    tax_year: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Calculates the exact marginal tax rate by evaluating the delta tax reduction
@@ -38,7 +39,8 @@ def calculate_marginal_rate(
         commune=commune,
         civil_status=civil_status,
         children_count=children_count,
-        deductions={}
+        deductions={},
+        tax_year=tax_year,
     )
     base_tax = base_calc["total_tax_chf"]
 
@@ -50,7 +52,8 @@ def calculate_marginal_rate(
         commune=commune,
         civil_status=civil_status,
         children_count=children_count,
-        deductions={"test_delta": delta_chf}
+        deductions={"test_delta": delta_chf},
+        tax_year=tax_year,
     )
     reduced_tax = reduced_calc["total_tax_chf"]
 
@@ -65,14 +68,15 @@ def calculate_marginal_rate(
         commune=commune,
         civil_status=civil_status,
         children_count=children_count,
-        deductions={"claimed": claimed_deduction_chf}
+        deductions={"claimed": claimed_deduction_chf},
+        tax_year=tax_year,
     )
     total_cash_saved = round(max(0.0, base_tax - claimed_calc["total_tax_chf"]), 2)
 
     # Pillar 3a specific advice if category is PILLAR_3A
     pillar_3a_analysis = None
     if category.upper() in ["PILLAR_3A", "S4", "S4_SAEULE_3A"]:
-        cap_chf = STATUTORY_LIMITS_RAPPEN["PILLAR_3A_EMPLOYED"] / 100.0
+        cap_chf = pillar_3a_limit_chf(tax_year)
         remaining_gap_chf = max(0.0, cap_chf - claimed_deduction_chf)
         full_cap_calc = calculate_swiss_tax(
             gross_income_chf=annual_gross_income_chf,
@@ -80,7 +84,8 @@ def calculate_marginal_rate(
             commune=commune,
             civil_status=civil_status,
             children_count=children_count,
-            deductions={"s4": cap_chf}
+            deductions={"s4": cap_chf},
+            tax_year=tax_year,
         )
         potential_max_saved = round(max(0.0, base_tax - full_cap_calc["total_tax_chf"]), 2)
         additional_saving_opportunity = round(max(0.0, potential_max_saved - total_cash_saved), 2)
@@ -112,6 +117,7 @@ def main():
     parser.add_argument("--children", type=int, default=0, help="Number of dependent minor children")
     parser.add_argument("--deduction", type=float, default=1000.0, help="Proposed deductible expense in CHF")
     parser.add_argument("--category", type=str, default="GENERAL", help="Tax category (e.g. PILLAR_3A, S7_WEITERBILDUNG)")
+    parser.add_argument("--tax-year", type=int, choices=[2025, 2026, 2027])
     parser.add_argument("--json", action="store_true", help="Output pure JSON format")
 
     args = parser.parse_args()
@@ -122,7 +128,8 @@ def main():
         civil_status=args.status,
         children_count=args.children,
         claimed_deduction_chf=args.deduction,
-        category=args.category
+        category=args.category,
+        tax_year=args.tax_year,
     )
 
     if args.json:

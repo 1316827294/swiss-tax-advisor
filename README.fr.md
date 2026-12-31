@@ -40,7 +40,9 @@ Déposez votre certificat de salaire (Lohnausweis PDF/TXT), vos attestations du 
 | Module | Description |
 |---|---|
 | 🧮 **Moteur Déterministe** | Aucun calcul approximatif. Barèmes officiels pour les 26 cantons (impôt fédéral direct IFD, impôt cantonal, coefficient communal, impôt ecclésiastique, fortune) avec arrondi légal suisse à 5 centimes |
-| 📁 **Ingestion Automatique de Documents** | Déposez vos pièces dans `./documents/` : extraction instantanée du certificat de salaire (cases 1 à 15), attestations 3a et soldes bancaires |
+| 📁 **Ingestion Automatique de Documents** | Déposez vos pièces dans `./documents/` : extraction instantanée du certificat de salaire (cases 1 à 15), attestations 3a, soldes bancaires et relevés IBKR |
+| 📈 **Relevé de Courtage & Formulaire DA-1** | Traitement automatisé des relevés Interactive Brokers (IBKR) CSV ; extraction de l'état des titres au 31.12, dividendes et imputation de l'impôt à la source américain de 15% via le **Formulaire DA-1 / R-US 164**, ainsi que les frais de garde (LIFD art. 32) |
+| 📑 **Relevé Fiscal eCH-0196 & Code PDF417** | Génération native du fichier XML eCH-0196 v2.1 officiel suisse et du code-barres 2D PDF417 pour l'importation en un clic dans les 26 cantons (alternative hors-ligne gratuite à Taxpats, économie de 80 à 300 CHF de frais bancaires) |
 | 💰 **Tableau de Bord Fiscal en Direct** | Badge permanent affichant l'impôt estimé et l'économie potentielle ; calcul immédiat de la variation d'impôt (Delta) lors d'une modification |
 | 📋 **Guides Officiels Pas-à-Pas (eTax)** | Génération de listes de saisie case par case pour VaudTax (VD), GeTax (GE), TaxMe (BE), FriTax (FR), ValTax (VS), eTax.zh (ZH), etc. |
 | 🛡️ **Radar de Risque Fiscal** | Évaluation préalable des déclarations selon les algorithmes de filtrage cantonal (contrôle de nécessité pour l'AG CFF, formations continues >15%) |

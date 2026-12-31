@@ -15,6 +15,7 @@ import json
 import argparse
 from datetime import date
 from typing import Dict, Any, Optional
+from swiss_tax_math import ANNUAL_RULES, pillar_3a_limit_chf
 
 # Add scripts directory to path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -78,7 +79,7 @@ def generate_etax_guide(year: int) -> Dict[str, Any]:
 
     # Canton specific generator router
     if canton == "BE":
-        content = _guide_bern_taxme(year, gross, s1_commute, s2_meals, s4_3a, insurance, bank_bal, meta)
+        content = _guide_bern_taxme(year, s1_commute, s2_meals, s4_3a, insurance, bank_bal, meta, tax)
     elif canton == "ZH":
         content = _guide_zurich_etax(year, gross, s1_commute, s2_meals, s4_3a, insurance, bank_bal, meta)
     elif canton == "ZG":
@@ -103,6 +104,11 @@ def generate_etax_guide(year: int) -> Dict[str, Any]:
         # Standard Swiss German eTax suite (SG, SO, TG, SZ, GR, BL, SH, AR, AI, GL, UR, OW, NW)
         content = _guide_standard_german_etax(year, canton, gross, s1_commute, s2_meals, s4_3a, insurance, bank_bal, meta)
 
+    # Append Phase 2 Wertschriftenverzeichnis & DA-1 section if broker positions exist
+    securities_details = tax.get("wealth", {}).get("securities_details")
+    if securities_details:
+        content += _generate_securities_section(securities_details, canton, year)
+
     # Save report
     save_res = user_profile.cmd_save_report(year, f"etax_guide_{canton.lower()}", content)
     return {
@@ -116,30 +122,102 @@ def generate_etax_guide(year: int) -> Dict[str, Any]:
         "guide_markdown": content
     }
 
+# ── Securities Section Implementation ──────────────────────────────────────────
+def _generate_securities_section(sec_data: Dict[str, Any], canton: str, year: int) -> str:
+    if not sec_data:
+        return ""
+    
+    broker = sec_data.get("broker", "Interactive Brokers (IBKR)")
+    acc = sec_data.get("account_id", "U1234567")
+    total_val = sec_data.get("securities_value_chf", 0.0)
+    total_div = sec_data.get("dividend_income_chf", 0.0)
+    total_us_tax = sec_data.get("us_withholding_tax_chf", 0.0)
+    da1 = sec_data.get("da1_tax_credit_chf", total_us_tax)
+    depot = sec_data.get("depotgebuehren_chf", 0.0)
+    positions = sec_data.get("positions", [])
+
+    lines = [
+        "\n---",
+        "## 📈 Wertschriftenverzeichnis & DA-1 (海外证券与美股股息抵税抄表单)",
+        f"> **券商平台**: {broker} | **账户编号**: `{acc}` | **计税汇率**: ESTV 官方基准 USD/CHF",
+        "> **核心法条依据**: 个人私有财产买卖股票/ETF **资本利得 100% 依法免税** (DBG Art. 16 Abs. 3)；美股股息 15% 境外预扣税全额按 **Formular DA-1 / R-US 164** 申请税额抵免！\n",
+        "### 1. 证券持仓与收益明细 (逐项照抄)",
+        "| 代码/Symbol | 标的名称 | ISIN | 12.31 股数 | 年末税收市值 (CHF) | 当年分红毛额 (CHF) | DA-1 退税额 (CHF) |",
+        "|:---|:---|:---|:---:|---:|---:|---:|"
+    ]
+
+    for pos in positions:
+        sym = pos.get("symbol", "-")
+        name = pos.get("name", sym)
+        isin = pos.get("isin", "-")
+        qty = pos.get("quantity", 0)
+        v_chf = pos.get("value_chf", 0.0)
+        lines.append(f"| **{sym}** | {name} | `{isin}` | {qty:,.2f} | CHF {v_chf:,.2f} | -- | -- |")
+
+    lines.append(f"| **总计 / Total** | -- | -- | -- | **CHF {total_val:,.2f}** | **CHF {total_div:,.2f}** | **CHF {da1:,.2f}** |")
+    lines.append("\n### 2. 各州税局电子系统关键录入框对照速查")
+    lines.append(f"- **Wertschriftenbestand per 31.12 (申报财富税总额)**: 填入 `CHF {total_val:,.2f}`")
+    lines.append(f"- **Bruttoertrag / Dividenden (申报投资所得税)**: 填入 `CHF {total_div:,.2f}`")
+    lines.append(f"- **Formular DA-1 / R-US 164 (联邦退税申请额 - 15% US 税)**: 填入申请抵免 `CHF {da1:,.2f}`")
+    if depot > 0:
+        lines.append(f"- **Verwaltungskosten / Depotgebühren (证券管理费法定扣除)**: 填入 `CHF {depot:,.2f}` *(依据 DBG Art. 32 Abs. 1)*")
+
+    lines.append(f"\n> 💡 **提示**：若所在州支持导入 **eCH-0196** 标准电子税单，请直接使用生成的 `eSteuerauszug_IBKR_{year}.xml` 一键上传，无需手动键入上述表格！\n")
+    return "\n".join(lines)
+
 # ── Canton Implementation Details ─────────────────────────────────────────────
 
-def _guide_bern_taxme(year: int, gross: float, s1: float, s2: float, s4: float, ins: float, bank: float, meta: Dict) -> str:
-    return f"""# 🇨🇭 {meta['name_zh']} (BE) 官方申报指南 ({year} 年度)
+def _guide_bern_taxme(year: int, s1: float, s2: float, s4: float, ins: float, bank: float, meta: Dict, tax: Dict) -> str:
+    income = tax.get("income", {}).get("net_salary_chf")
+    paid = tax.get("payments", {}).get("salary_withholding_chf")
+    wage_text = f"CHF {income:,.2f}" if income is not None else "待从工资证明第 11 栏核对"
+    payment_text = f"CHF {paid:,.2f}" if paid is not None else "待核对，未自动视为零"
+    pension = tax.get("pension", {})
+    has_pension = pension.get("has_pension_fund", True)
+    earnings = pension.get("net_earned_income_chf")
+    small_limit = pillar_3a_limit_chf(year)
+    large_limit = ANNUAL_RULES["federal"].get(str(year), {}).get("pillar3aWithoutPensionChf", 36288)
+    limit_text = (
+        f"有第二支柱上限 CHF {small_limit:,.0f}；无第二支柱按净劳动收入的 20%，至多 CHF {large_limit:,.0f}。"
+    )
+    if not has_pension and earnings is not None:
+        limit_text += f"按已录入的净劳动收入，本年普通缴款限额为 CHF {pillar_3a_limit_chf(year, False, earnings):,.2f}。"
+    federal_commute = ANNUAL_RULES["federal"].get(str(year), {}).get("commuteChf", 3200)
+    year_help = (
+        f"[伯尔尼州 {year} 税年在线指南](https://www.wegleitung.sv.fin.be.ch/de/start/np{year}.html)"
+        if year <= 2026 else
+        "[伯尔尼州年度扣除表](https://www.taxinfo.sv.fin.be.ch/taxinfo/db54d8ed-6f90-4527-9cf6-0599b6725e79)"
+        "。按申报邀请选择税年，页面名称以开放后的界面为准"
+    )
+    return f"""# 🇨🇭 {meta['name_zh']} (BE) TaxMe 填报准备 ({year} 税年)
 
-> **官方软件/门户**: [{meta['portal']}]({meta['url']})  
-> 登录 TaxMe 后，按左侧菜单逐项对照填入以下数值（5 分钟完成网报）：
+> [{meta['portal']}]({meta['url']}) · {year_help}。
 
 ---
 
 ### 1. 收入申报 【Einkünfte aus unselbständiger Erwerbstätigkeit】
-* **Ziffer 1 (Lohn / Bruttolohn)**: 填入 `CHF {gross:,.2f}`
-* **Ziffer 13.1 (Verbilligte Verpflegung)**: {'勾选 Kantine / 食堂餐补' if s2 == 1600 else '未勾选 / 外部餐饮'}
+* **Nettolohn** 使用每份当年 Lohnausweis 的第 11 栏。当前记录为 **{wage_text}**。按雇主逐份核对并附上当年的工资证明。
+* 餐补按工资证明的食堂或午餐券标记及实际合资格工作日核实。
 
-### 2. 职业支出扣除 【Berufskosten】
-* **Ziffer 2.1 (Fahrkosten)**: 交通方式勾选 **ÖV**，填入 `CHF {s1:,.2f}` *(伯尔尼上限 CHF 7,000；联邦直接税系统自动限额为 CHF 3,200)*
-* **Ziffer 2.2 (Mehrkosten Verpflegung)**: 填入伙食定额 `CHF {s2:,.2f}` *(餐补 1,600 / 外食 3,200)*
+### 2. 已扣工资税 【Quellensteuer】
+* **Lohnausweis 第 12 栏，同一税年的已扣金额**为 **{payment_text}**。同一笔扣缴只申报一次。
+* 如已收到普通申报或 NOV 的申报通知，按通知完成 {year} 税年申报。已缴工资预扣税由税局在普通核定中抵计，核对 Schlussabrechnung 的抵计金额及补退差额。工资预扣税与证券的 DA-1 分别核对。
+* [伯尔尼州 NOV 结算说明](https://www.taxinfo.sv.fin.be.ch/taxinfo/17b153fb-98d7-40ee-b9f4-288dd5138603)
 
-### 3. 养老与一般扣除 【Vorsorge & Abzüge】
-* **Ziffer 6.1 (Säule 3a)**: 填入 `CHF {s4:,.2f}` *(全额免税)*
-* **Ziffer 6.3 (Versicherungsprämien)**: 填入 `CHF {ins:,.2f}`
+### 3. 职业支出扣除 【Berufskosten】
+* **Fahrkosten** 按实际交通方式核对 `CHF {s1:,.2f}`。州税上限 CHF 7,000，联邦上限 CHF {federal_commute:,.0f}。
+* **Mehrkosten Verpflegung** 核对可申报餐费 `CHF {s2:,.2f}`。
 
-### 4. 财产税申报 【Wertschriften- und Guthabenverzeichnis】
+### 4. 养老与一般扣除 【Vorsorge & Abzüge】
+* **Beiträge Säule 3a** 按当年凭证核对普通缴款 `CHF {s4:,.2f}`。{limit_text}
+* 补缴以前年度缺口时，按获准补缴的凭证核对其实际付款税年。
+* **Versicherungsprämien** 核对当年保费 `CHF {ins:,.2f}`。
+
+### 5. 财产税申报 【Wertschriften- und Guthabenverzeichnis】
 * **Saldo per 31.12.{year}**: 填入所有账户年末存款余额 `CHF {bank:,.2f}`
+
+### 6. 自住房 【Liegenschaften】
+* {year} 税年{'继续按现行规则申报 Eigenmietwert 及符合资格的房产费用' if year < ANNUAL_RULES['homeOwnershipReformYear'] else '按改革生效后的规则核对自住房项目'}。改革生效日为 **{ANNUAL_RULES['homeOwnershipReformYear']} 年 1 月 1 日**。
 """
 
 def _guide_zurich_etax(year: int, gross: float, s1: float, s2: float, s4: float, ins: float, bank: float, meta: Dict) -> str:

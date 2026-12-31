@@ -1,0 +1,41 @@
+{
+  "sources": {
+    "federal2026": "https://www.estv.admin.ch/dam/de/sd-web/vFK3ntWLQ4s4/2-215-D-2025-d.pdf",
+    "federal2027": "https://www.estv.admin.ch/dam/de/sd-web/sqbIsYvx0tZg/2-220-D-2026-de.pdf",
+    "pillar3a": "https://www.bsv.admin.ch/de/die-dritte-saeule",
+    "bernTariff": "https://www.estv2.admin.ch/stp/kb/be-de.pdf#page=13",
+    "bern2027": "https://www.taxinfo.sv.fin.be.ch/taxinfo/d64c196a-78f6-4be9-b38f-ba988540bfd2",
+    "bernMultipliers": "https://www.sv.fin.be.ch/de/start/themen/steuern-berechnen/steueranlagen.html",
+    "bernDeductions": "https://www.taxinfo.sv.fin.be.ch/taxinfo/db54d8ed-6f90-4527-9cf6-0599b6725e79",
+    "homeOwnership": "https://www.admin.ch/de/newnsb/yGTqBPowRqyVh0zPokW-q"
+  },
+  "homeOwnershipReformYear": 2029,
+  "federal": {
+    "2026": {
+      "pillar3aWithPensionChf": 7258, "pillar3aWithoutPensionChf": 36288,
+      "commuteChf": 3300, "educationChf": 13000, "childcareChf": 25800,
+      "childDeductionChf": 6800, "childCreditChf": 263,
+      "single": [[0,0,0],[15200,0,0.77],[33200,138.60,0.88],[43500,229.20,2.64],[58000,612,2.97],[76200,1152.50,5.94],[82100,1502.95,6.60],[108900,3271.75,8.80],[141500,6140.55,11],[185100,10936.55,13.20],[794000,91310,11.50]],
+      "married": [[0,0,0],[29700,0,1],[53400,237,2],[61300,395,3],[79100,929,4],[94900,1561,5],[108700,2251,6],[120600,2965,7],[130500,3658,8],[138400,4290,9],[144300,4821,10],[148300,5221,11],[150400,5452,12],[152400,5692,13],[941400,108261,11.50]]
+    },
+    "2027": {
+      "pillar3aWithPensionChf": 7373, "pillar3aWithoutPensionChf": 36864,
+      "commuteChf": 3300, "educationChf": 13100, "childcareChf": 25900,
+      "childDeductionChf": 6800, "childCreditChf": 264,
+      "single": [[0,0,0],[15300,0,0.77],[33400,139.35,0.88],[43700,229.95,2.64],[58300,615.35,2.97],[76500,1155.85,5.94],[82400,1506.30,6.60],[109400,3288.30,8.80],[142200,6174.70,11],[185900,10981.70,13.20],[797500,91712.50,11.50]],
+      "married": [[0,0,0],[29900,0,1],[53700,238,2],[61600,396,3],[79500,933,4],[95400,1569,5],[109200,2259,6],[121200,2979,7],[131100,3672,8],[139100,4312,9],[145000,4843,10],[149000,5243,11],[151100,5474,12],[153100,5714,13],[946000,108790,11.50]]
+    }
+  },
+  "bern": {
+    "multiplier": {"2026": 2.975, "2027": 2.93},
+    "cityMultiplier": 1.54,
+    "generalDeductionChf": 5300,
+    "modestIncomeSingle": {"incomeThresholdChf": 16700, "deduction2026Chf": 1100, "deduction2027Chf": 2200, "reductionChf": 150},
+    "modestIncomeMarried": {"incomeThresholdChf": 22300, "deduction2026Chf": 2200, "deduction2027Chf": 4400, "reductionChf": 300},
+    "commuteChf": 7000, "childcareChf": 16000, "educationChf": 12500,
+    "childDeductionChf": 8300, "insuranceSingleChf": 2450, "insuranceMarriedChf": 4900, "insuranceChildChf": 700,
+    "single": [[3300,1.95],[3300,2.9],[9800,3.6],[16100,4.15],[26900,4.45],[26900,5],[26900,5.6],[26900,5.75],[26900,5.9],[26900,6.05],[37700,6.15],[86900,6.3],[152100,6.4],[null,6.5]],
+    "married": [[3300,1.55],[3300,1.65],[9800,2.85],[16100,3.65],[26900,3.8],[26900,4.3],[26900,4.85],[26900,5.2],[41700,5.7],[54300,5.85],[54300,5.95],[54300,6.2],[141300,6.4],[null,6.5]],
+    "wealth": [[36000,0],[41000,0.04],[139000,0.07],[221000,0.08],[371000,0.1],[551000,0.12],[2369000,0.13],[2575000,0.135],[null,0.125]]
+  }
+}

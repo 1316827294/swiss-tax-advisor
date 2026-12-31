@@ -8,7 +8,39 @@ Cantonal Tax, Communal Tax, and Wealth Tax across Swiss cantons.
 import sys
 import json
 import argparse
+import math
+from pathlib import Path
 from typing import Dict, Any, Optional
+
+with Path(__file__).with_name("annual_tax_rules.json").open(encoding="utf-8") as rules_file:
+    ANNUAL_RULES = json.load(rules_file)
+
+
+def pillar_3a_limit_chf(tax_year: Optional[int], has_pension_fund: bool = True,
+                        net_earned_income_chf: Optional[float] = None) -> float:
+    rules = ANNUAL_RULES["federal"].get(str(tax_year), {})
+    if has_pension_fund:
+        return rules.get("pillar3aWithPensionChf", 7258)
+    if net_earned_income_chf is None:
+        raise ValueError("Net earned income is required without a second-pillar pension fund")
+    return min(max(0, net_earned_income_chf) * 0.2, rules.get("pillar3aWithoutPensionChf", 36288))
+
+
+def bern_basic_tax_rappen(amount_rappen: int, bands: list, step_chf: int = 100) -> int:
+    remaining_chf = max(0, amount_rappen // (step_chf * 100) * step_chf)
+    tax_rappen = 0.0
+    for width, rate in bands:
+        portion = min(remaining_chf, width) if width is not None else remaining_chf
+        tax_rappen += portion * rate
+        remaining_chf -= portion
+        if not remaining_chf:
+            break
+    return math.floor(round(tax_rappen, 6) / 5) * 5
+
+
+def bern_taxable_wealth_chf(net_wealth_chf: float, year: int, married: bool, children_count: int) -> float:
+    household_deduction = 18000 if married else (9000 if year == 2027 else 0)
+    return max(0, net_wealth_chf - household_deduction - 18000 * children_count)
 
 # Statutory caps and default tax rates for Switzerland (2025/2026)
 STATUTORY_LIMITS_RAPPEN = {
@@ -70,7 +102,8 @@ def rappen_to_chf(rappen: int) -> float:
     """Converts integer Rappen to CHF float rounded to 2 decimals."""
     return round(rappen / 100.0, 2)
 
-def calculate_federal_direct_tax_rappen(taxable_income_rappen: int, civil_status: str, children_count: int = 0) -> int:
+def calculate_federal_direct_tax_rappen(taxable_income_rappen: int, civil_status: str, children_count: int = 0,
+                                        tax_year: Optional[int] = None, parent_tariff: bool = False) -> int:
     """
     Computes Federal Direct Tax (IFD / DBG) using official progressive tariff tables.
     Tarif A: Single individuals
@@ -79,7 +112,16 @@ def calculate_federal_direct_tax_rappen(taxable_income_rappen: int, civil_status
     if taxable_income_rappen <= 0:
         return 0
 
-    income_chf = taxable_income_rappen / 100.0
+    annual = ANNUAL_RULES["federal"].get(str(tax_year))
+    if annual:
+        income = taxable_income_rappen // 10000 * 100
+        married = civil_status.upper() in ("MARRIED", "REGISTERED_PARTNER")
+        bands = annual["married" if married or parent_tariff else "single"]
+        start, base, rate = next(band for band in reversed(bands) if income >= band[0])
+        amount = base + (income - start) * rate / 100
+        if parent_tariff or married:
+            amount -= children_count * annual["childCreditChf"]
+        return math.floor(round(amount * 100, 6) / 5) * 5 if amount >= 25 else 0
 
     # Child deduction for federal tax (6,700 CHF per child)
     child_rebate_rappen = children_count * STATUTORY_LIMITS_RAPPEN["CHILD_DEDUCTION_FEDERAL"]
@@ -151,7 +193,11 @@ def calculate_cantonal_communal_tax_rappen(
     taxable_income_rappen: int,
     canton: str,
     commune: Optional[str] = None,
-    church_tax: str = "NONE"
+    church_tax: str = "NONE",
+    tax_year: Optional[int] = None,
+    family_tariff: bool = False,
+    municipality_multiplier: Optional[float] = None,
+    church_multiplier: Optional[float] = None,
 ) -> Dict[str, int]:
     """
     Computes Cantonal, Communal, and Church tax in Rappen.
@@ -159,6 +205,16 @@ def calculate_cantonal_communal_tax_rappen(
     """
     canton_key = canton.upper()
     profile = CANTONAL_PROFILES.get(canton_key, DEFAULT_CANTON_PROFILE)
+    bern = ANNUAL_RULES["bern"]
+    if canton_key == "BE" and str(tax_year) in bern["multiplier"]:
+        basic = bern_basic_tax_rappen(taxable_income_rappen, bern["married" if family_tariff else "single"])
+        municipal = bern["cityMultiplier"] if municipality_multiplier is None else municipality_multiplier
+        church = bern["multiplier"][str(tax_year)] * 0.08 if church_multiplier is None else church_multiplier
+        return {
+            "cantonal_tax_rappen": round_to_5_rappen(basic * bern["multiplier"][str(tax_year)]),
+            "communal_tax_rappen": round_to_5_rappen(basic * municipal),
+            "church_tax_rappen": round_to_5_rappen(basic * church) if church_tax.upper() != "NONE" else 0,
+        }
     
     # Base tariff approximation (simple progressive scale on taxable income)
     taxable_chf = taxable_income_rappen / 100.0
@@ -194,8 +250,19 @@ def calculate_cantonal_communal_tax_rappen(
         "church_tax_rappen": church_tax_rappen
     }
 
-def calculate_wealth_tax_rappen(net_wealth_chf: float, canton: str) -> int:
+def calculate_wealth_tax_rappen(net_wealth_chf: float, canton: str, tax_year: Optional[int] = None,
+                               married: bool = False, children_count: int = 0,
+                               municipality_multiplier: Optional[float] = None) -> int:
     """Calculates Cantonal/Communal wealth tax on net assets above exemption threshold."""
+    bern = ANNUAL_RULES["bern"]
+    if canton.upper() == "BE" and str(tax_year) in bern["multiplier"]:
+        taxable_wealth_chf = bern_taxable_wealth_chf(net_wealth_chf, tax_year, married, children_count)
+        threshold_chf = 200000 if tax_year == 2027 and married else 100000
+        if taxable_wealth_chf < threshold_chf:
+            return 0
+        municipal = bern["cityMultiplier"] if municipality_multiplier is None else municipality_multiplier
+        basic = bern_basic_tax_rappen(chf_to_rappen(taxable_wealth_chf), bern["wealth"], 1000)
+        return round_to_5_rappen(basic * (bern["multiplier"][str(tax_year)] + municipal))
     if net_wealth_chf <= 100000.0:  # Exemption allowance (Freibetrag)
         return 0
     taxable_wealth = net_wealth_chf - 100000.0
@@ -214,11 +281,21 @@ def calculate_swiss_tax(
     net_wealth_chf: float = 0.0,
     insurance_premiums_chf: float = 0.0,
     higher_education_expenses_chf: float = 0.0,
-    rent_expenses_chf: float = 0.0
+    rent_expenses_chf: float = 0.0,
+    tax_year: Optional[int] = None,
+    salary_withholding_chf: float = 0.0,
+    has_pension_fund: bool = True,
+    net_earned_income_chf: Optional[float] = None,
+    parent_tariff: bool = False,
+    municipality_multiplier: Optional[float] = None,
+    church_multiplier: Optional[float] = None,
+    federal_deduction_overrides_chf: Optional[Dict[str, float]] = None,
+    federal_only: bool = False,
 ) -> Dict[str, Any]:
     """
     Main entrypoint for Swiss tax calculation.
     All deduction codes (s1, s2, s3, s4, s6, s7, insurance, education, rent, etc.) are capped by statutory laws.
+    Federal overrides are for separately calculated, nonstandard deduction entries with different federal amounts.
     """
     deductions = dict(deductions) if deductions else {}
     total_deductions_rappen = 0
@@ -226,6 +303,11 @@ def calculate_swiss_tax(
     canton_upper = canton.upper()
     canton_cfg = CANTON_26_CONFIG.get(canton_upper, DEFAULT_CANTON_PROFILE)
     is_married = civil_status.upper() in ["MARRIED", "REGISTERED_PARTNER"]
+    if not math.isfinite(salary_withholding_chf) or salary_withholding_chf < 0:
+        raise ValueError("Salary withholding must be a nonnegative CHF amount")
+    annual = ANNUAL_RULES["federal"].get(str(tax_year))
+    bern = ANNUAL_RULES["bern"] if annual and canton_upper == "BE" else None
+    federal_deduction_delta = 0
 
     # Extract or fallback from deductions dict if not passed explicitly as arguments
     if insurance_premiums_chf == 0.0:
@@ -249,23 +331,35 @@ def calculate_swiss_tax(
     for key, val in deductions.items():
         k = key.lower()
         val_rappen = chf_to_rappen(val)
+        federal_cap = None
         # Apply statutory caps
         if k in ["s1", "s1_fahrkosten", "commute"]:
-            commute_cap = canton_cfg.get("commute_cap_chf")
+            commute_cap = bern["commuteChf"] if bern else canton_cfg.get("commute_cap_chf")
+            if annual:
+                federal_cap = annual["commuteChf"] * 100
             if commute_cap is not None:
                 val_rappen = min(val_rappen, chf_to_rappen(commute_cap))
         elif k in ["s2", "s2_verpflegung", "meals"]:
             val_rappen = min(val_rappen, STATUTORY_LIMITS_RAPPEN["MEALS_STANDARD"])
         elif k in ["s4", "s4_saeule_3a", "pillar_3a"]:
-            val_rappen = min(val_rappen, STATUTORY_LIMITS_RAPPEN["PILLAR_3A_EMPLOYED"])
+            val_rappen = min(val_rappen, chf_to_rappen(pillar_3a_limit_chf(tax_year, has_pension_fund, net_earned_income_chf)))
         elif k in ["s6", "s6_kita", "childcare"]:
-            childcare_cap = canton_cfg.get("childcare_cap_chf", 25500.0)
-            val_rappen = min(val_rappen, chf_to_rappen(childcare_cap) * max(1, children_count))
+            childcare_cap = bern["childcareChf"] if bern else canton_cfg.get("childcare_cap_chf", 25500.0)
+            eligible_children = children_count if annual else max(1, children_count)
+            if annual:
+                federal_cap = annual["childcareChf"] * 100 * eligible_children
+            val_rappen = min(val_rappen, chf_to_rappen(childcare_cap) * eligible_children)
         elif k in ["s7", "s7_weiterbildung", "education"]:
-            val_rappen = min(val_rappen, STATUTORY_LIMITS_RAPPEN["EDUCATION_MAX"])
+            if annual:
+                federal_cap = annual["educationChf"] * 100
+            val_rappen = min(val_rappen, bern["educationChf"] * 100 if bern else federal_cap or STATUTORY_LIMITS_RAPPEN["EDUCATION_MAX"])
         elif k in ["behinderung", "disability"]:
             pass  # Zero threshold / 0% hurdle under DBG Art. 33 Abs. 1 Bst. hbis
 
+        if federal_cap is not None:
+            federal_deduction_delta += min(chf_to_rappen(val), federal_cap) - val_rappen
+        elif federal_deduction_overrides_chf and key in federal_deduction_overrides_chf:
+            federal_deduction_delta += chf_to_rappen(federal_deduction_overrides_chf[key]) - val_rappen
         total_deductions_rappen += val_rappen
         itemized_deductions[key] = rappen_to_chf(val_rappen)
 
@@ -277,6 +371,9 @@ def calculate_swiss_tax(
             if is_married
             else canton_cfg.get("insurance_cap_single", 2400.0)
         ) + (children_count * canton_cfg.get("insurance_cap_child", 0.0))
+        if bern:
+            ins_cap_chf = bern["insuranceMarriedChf" if is_married else "insuranceSingleChf"]
+            ins_cap_chf += children_count * bern["insuranceChildChf"]
         ins_cap_rappen = chf_to_rappen(ins_cap_chf)
 
         if canton_upper == "GE":
@@ -285,6 +382,9 @@ def calculate_swiss_tax(
             ins_allowable_rappen = min(ins_claimed_rappen, ins_cap_rappen)
 
         total_deductions_rappen += ins_allowable_rappen
+        if annual:
+            federal_insurance = (3700 if is_married else 1800) + 700 * children_count
+            federal_deduction_delta += min(ins_claimed_rappen, federal_insurance * 100) - ins_allowable_rappen
         itemized_deductions["insurance_premiums"] = rappen_to_chf(ins_allowable_rappen)
 
     # 2. Higher Education Deduction for Young Adults (Ausbildungskosten volljähriger Kinder)
@@ -320,25 +420,51 @@ def calculate_swiss_tax(
         total_deductions_rappen += rent_allowable_rappen
         itemized_deductions["rent_expenses"] = rappen_to_chf(rent_allowable_rappen)
 
+    if bern:
+        general_chf = bern["generalDeductionChf"] * (2 if is_married else 1)
+        child_chf = bern["childDeductionChf"] * children_count
+        before_relief = max(0, gross_rappen / 100 - total_deductions_rappen / 100 - general_chf - child_chf)
+        relevant_income = before_relief + 0.1 * bern_taxable_wealth_chf(net_wealth_chf, tax_year, is_married, children_count)
+        modest = bern["modestIncomeMarried" if is_married else "modestIncomeSingle"]
+        steps = math.ceil(max(0, relevant_income - modest["incomeThresholdChf"]) / 2000)
+        low_income_chf = max(0, modest[f"deduction{tax_year}Chf"] + 600 * children_count - steps * modest["reductionChf"])
+        social_rappen = chf_to_rappen(general_chf + child_chf + low_income_chf)
+        itemized_deductions.update(bern_general=general_chf, bern_children=child_chf, bern_modest_income=low_income_chf)
+        total_deductions_rappen += social_rappen
+        federal_deduction_delta -= social_rappen
+    if annual:
+        federal_deduction_delta += (annual["childDeductionChf"] * children_count + (2800 if is_married else 0)) * 100
     taxable_rappen = max(0, gross_rappen - total_deductions_rappen)
 
     # 1. Federal Direct Tax
-    fed_rappen = calculate_federal_direct_tax_rappen(taxable_rappen, civil_status, children_count)
+    federal_taxable_rappen = max(0, gross_rappen - total_deductions_rappen - federal_deduction_delta)
+    fed_rappen = calculate_federal_direct_tax_rappen(federal_taxable_rappen, civil_status, children_count, tax_year, parent_tariff)
+    if federal_only:
+        return {
+            "gross_income_chf": rappen_to_chf(gross_rappen),
+            "federal_taxable_income_chf": rappen_to_chf(federal_taxable_rappen),
+            "federal_tax_chf": rappen_to_chf(fed_rappen),
+        }
 
     # 2. Cantonal and Communal Tax
-    cantonal_res = calculate_cantonal_communal_tax_rappen(taxable_rappen, canton, commune, church_tax)
+    cantonal_res = calculate_cantonal_communal_tax_rappen(
+        taxable_rappen, canton, commune, church_tax, tax_year, is_married or parent_tariff,
+        municipality_multiplier, church_multiplier,
+    )
     cantonal_rappen = cantonal_res["cantonal_tax_rappen"]
     communal_rappen = cantonal_res["communal_tax_rappen"]
     church_rappen = cantonal_res["church_tax_rappen"]
 
     # 3. Wealth Tax
-    wealth_rappen = calculate_wealth_tax_rappen(net_wealth_chf, canton)
+    wealth_rappen = calculate_wealth_tax_rappen(net_wealth_chf, canton, tax_year, is_married, children_count, municipality_multiplier)
 
     total_tax_rappen = fed_rappen + cantonal_rappen + communal_rappen + church_rappen + wealth_rappen
+    withholding_rappen = chf_to_rappen(salary_withholding_chf)
     effective_rate = (total_tax_rappen / gross_rappen * 100.0) if gross_rappen > 0 else 0.0
 
     return {
         "status": "success",
+        "tax_year": tax_year,
         "currency": "CHF",
         "canton": canton.upper(),
         "commune": commune,
@@ -347,6 +473,7 @@ def calculate_swiss_tax(
         "gross_income_chf": rappen_to_chf(gross_rappen),
         "total_deductions_chf": rappen_to_chf(total_deductions_rappen),
         "taxable_income_chf": rappen_to_chf(taxable_rappen),
+        "federal_taxable_income_chf": rappen_to_chf(federal_taxable_rappen),
         "itemized_deductions_chf": itemized_deductions,
         "federal_tax_chf": rappen_to_chf(fed_rappen),
         "cantonal_tax_chf": rappen_to_chf(cantonal_rappen),
@@ -354,6 +481,8 @@ def calculate_swiss_tax(
         "church_tax_chf": rappen_to_chf(church_rappen),
         "wealth_tax_chf": rappen_to_chf(wealth_rappen),
         "total_tax_chf": rappen_to_chf(total_tax_rappen),
+        "salary_withholding_chf": rappen_to_chf(withholding_rappen),
+        "settlement_balance_chf": rappen_to_chf(total_tax_rappen - withholding_rappen),
         "effective_tax_rate_pct": round(effective_rate, 2),
     }
 
@@ -370,6 +499,10 @@ def main():
     parser.add_argument("--insurance-premiums", type=float, default=0.0, help="Claimed insurance premiums in CHF")
     parser.add_argument("--higher-education", type=float, default=0.0, help="Higher education expenses for young adults in CHF")
     parser.add_argument("--rent-expenses", type=float, default=0.0, help="Rent expenses for rent relief deduction in CHF")
+    parser.add_argument("--tax-year", type=int, choices=[2025, 2026, 2027])
+    parser.add_argument("--salary-withholding", type=float, default=0, help="Swiss salary withholding paid for the selected tax year in CHF")
+    parser.add_argument("--without-pension-fund", action="store_true")
+    parser.add_argument("--net-earned-income", type=float)
     parser.add_argument("--json", action="store_true", help="Output pure JSON format")
 
     args = parser.parse_args()
@@ -390,7 +523,11 @@ def main():
         net_wealth_chf=args.net_wealth,
         insurance_premiums_chf=args.insurance_premiums,
         higher_education_expenses_chf=args.higher_education,
-        rent_expenses_chf=args.rent_expenses
+        rent_expenses_chf=args.rent_expenses,
+        tax_year=args.tax_year,
+        salary_withholding_chf=args.salary_withholding,
+        has_pension_fund=not args.without_pension_fund,
+        net_earned_income_chf=args.net_earned_income,
     )
 
     if args.json:

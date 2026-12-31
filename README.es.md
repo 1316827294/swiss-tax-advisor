@@ -40,7 +40,9 @@ Coloque su certificado de salario (Lohnausweis PDF/TXT), justificantes del 3er p
 | Módulo | Descripción |
 |---|---|
 | 🧮 **Motor Determinista** | Sin estimaciones mentales. Baremos oficiales para los 26 cantones (impuesto federal directo IFD, cantonal, coeficiente municipal, eclesiástico, patrimonio) con redondeo suizo legal a 5 céntimos |
-| 📁 **Ingesta Automática de Documentos** | Coloque archivos en `./documents/`: extracción instantánea del certificado de salario (casillas 1 a 15), 3er pilar y saldos bancarios |
+| 📁 **Ingesta Automática de Documentos** | Coloque archivos en `./documents/`: extracción instantánea del certificado de salario (casillas 1 a 15), 3er pilar, saldos bancarios y extractos IBKR |
+| 📈 **Extracto de Bróker & Formulario DA-1** | Ingesta automática de extractos CSV de Interactive Brokers (IBKR); extracción de patrimonio en valores al 31.12, dividendos y recuperación de retención estadounidense del 15% mediante **Formulario DA-1 / R-US 164**, más comisiones de custodia (LIFD art. 32) |
+| 📑 **Declaración Electrónica eCH-0196 & Código PDF417** | Generación nativa del archivo XML oficial suizo eCH-0196 v2.1 y código de barras 2D PDF417 para importación en 1 clic en los 26 cantones (alternativa offline gratuita a Taxpats, ahorra 80–300 CHF de comisiones bancarias) |
 | 💰 **Panel Fiscal en Tiempo Real** | Visualización continua del impuesto estimado y del ahorro potencial; cálculo inmediato de la diferencia (Delta) al modificar datos |
 | 📋 **Guías Oficiales Casilla por Casilla (eTax)** | Tablas de equivalencia para TaxMe (BE), eTax.zh (ZH), VaudTax (VD), GeTax (GE), EasyTax (AG), BalTax (BS), eTax.zug (ZG), etc. |
 | 🛡️ **Radar de Riesgo de Auditoría** | Simulación del cribado cantonal (*Risikobasierte Fallauswahl*, principio de necesidad para el abono general GA de SBB, formación >15%) |

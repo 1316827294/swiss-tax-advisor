@@ -18,12 +18,14 @@ An **open-source, sovereign, and deterministic AI Agent Skill** for Swiss person
 | Capability | Details |
 |---|---|
 | 🧮 **Deterministic Tax Engine** | Federal IFD/DBG + cantonal + communal + wealth tax across all 26 cantons, 5-Rappen precision |
-| 📁 **Document Auto-Ingestion** | Drop Lohnausweis (boxes 1–15), Pillar 3a, or bank statements into `./documents/` for instant auto-filling |
+| 📁 **Document Auto-Ingestion** | Drop Lohnausweis (boxes 1–15), Pillar 3a, bank, or IBKR statements into `./documents/` for instant auto-filling |
+| 📈 **Broker & DA-1 Reclaim** | Ingest Interactive Brokers (IBKR) CSV; extract 31.12 portfolio value, dividends, and US 15% tax refund (Formular DA-1 / R-US 164) |
+| 📑 **eCH-0196 & PDF417 Barcode** | Generate official Swiss e-Tax statement XML & PDF417 2D barcode for 1-click import into 26 cantons (free offline alternative to Taxpats, saves CHF 80–300 bank fees) |
 | 💰 **Live Tax Dashboard & Hot-Edit** | Real-time tax countdown badge; instantly displays exact CHF savings when amounts are updated |
 | 🛡️ **Audit Risk Radar** | Cantonal pre-audit safety score (0–100) before submission |
 | 💡 **Tax-Saving Advisory** | Pillar 3a gap, dual-earner deduction, healthcare franchise optimizer, Quellensteuer NOV |
 | 📋 **Canton eTax Filling Guides** | Box-by-box filing instructions for official portals (TaxMe, eTax.zh, VaudTax, GeTax) |
-| 📝 **Official Deliverables** | Steuerdossier, eTax step-by-step guide, Fristerstreckung letter |
+| 📝 **Official Deliverables** | 6 deliverables: Steuerdossier, eTax step-by-step guide, eCH-0196 XML statement, Fristerstreckung letter, etc. |
 | 🌐 **Multilingual** | DE / FR / IT / EN / ZH auto-detection; official letters in canton's language |
 | 🔒 **Privacy (DSG/FADP)** | 100% local in `./user/`; AHV and IBAN auto-masking in all summaries |
 
@@ -315,6 +317,13 @@ python3 scripts/advanced_advisory.py franchise --spend 1200
 python3 scripts/advanced_advisory.py relocation --income 120000 --from-canton ZH --to-canton ZG
 ```
 
+### Generate official Swiss e-Tax statement (eCH-0196 & PDF417 barcode)
+
+```bash
+# Convert Interactive Brokers (IBKR) activity statement into official eCH-0196 XML + PDF417 deliverable
+python3 scripts/ech0196_generator.py generate 2025 --csv documents/activity_statement.csv
+```
+
 #### 🗺️ What do these three advisors do?
 
 **`nov` — Quellensteuer Ordinary Filing Decision (B/L-permit holders)**
@@ -390,11 +399,13 @@ python3 scripts/audit_risk_evaluator.py \
 2. 💡 Health franchise: if your annual medical bills are under CHF 1,011, switching to the CHF 2,500 franchise saves you **CHF 750/year**
 3. 💡 Considering relocation? Moving from BE to ZG on CHF 95,000 would save you roughly **CHF 7,000–9,000/year** in taxes
 
-**AI then generates (using `templates/`):**
-- 📄 `Steuerdossier_2025_Bern.md` — complete tax archive
-- 📋 `eTax_Guide_Bern.md` — box-by-box eTax software guide
-- 💰 `Tax_Saving_Report.md` — personalised optimisation plan
-- 📩 `Fristerstreckung.txt` — deadline extension letter (if needed)
+**AI then generates all 6 official deliverables:**
+- 📄 `Steuerdossier_2025_Bern.md` — complete tax archive & calculation breakdown
+- 📋 `eTax_Guide_Bern.md` — box-by-box eTax guide with Wertschriftenverzeichnis
+- 📱 `eSteuerauszug_IBKR_2025.xml` & `eSteuerauszug_IBKR_2025.md` — official eCH-0196 e-tax statement with PDF417 2D barcode for 1-click import into 26 cantons
+- 💰 `Tax_Saving_Report.md` — personalised optimisation & marginal rate plan
+- 🛡️ `Audit_Risk_Report.md` — cantonal risk radar & documentation checklist
+- 📩 `Fristerstreckung.txt` — formal deadline extension application letter
 
 ---
 

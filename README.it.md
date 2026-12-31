@@ -40,7 +40,9 @@ Trascina il tuo certificato di salario (Lohnausweis PDF/TXT), le attestazioni de
 | Modulo | Descrizione |
 |---|---|
 | 🧮 **Motore Deterministico** | Nessun calcolo a mente. Tariffe legali per tutti i 26 cantoni (IFD federale, imposta cantonale, moltiplicatore comunale, imposta di culto, sostanza) con arrotondamento svizzero a 5 centesimi |
-| 📁 **Riconoscimento Automatico Documenti** | Inserisci i file in `./documents/`: lettura immediata del certificato di salario (punti da 1 a 15), attestazioni 3a e saldi di conti bancari |
+| 📁 **Riconoscimento Automatico Documenti** | Inserisci i file in `./documents/`: lettura immediata del certificato di salario (punti da 1 a 15), attestazioni 3a, saldi di conti bancari ed estratti IBKR |
+| 📈 **Estratto Broker & Modulo DA-1** | Analisi automatizzata degli estratti conto Interactive Brokers (IBKR) CSV; estrazione della sostanza in titoli al 31.12, dividendi e computo dell'imposta alla fonte USA al 15% tramite **Modulo DA-1 / R-US 164**, oltre alle spese di custodia (LIFD art. 32) |
+| 📑 **Attestazione Fiscale eCH-0196 & Codice PDF417** | Generazione nativa del file XML ufficiale svizzero eCH-0196 v2.1 e del codice a barre 2D PDF417 per l'importazione in 1 clic in tutti i 26 cantoni (alternativa offline gratuita a Taxpats, risparmio di 80–300 CHF di spese bancarie) |
 | 💰 **Cruscotto Fiscale in Tempo Reale** | Visualizzazione costante dell'imposta stimata e del risparmio potenziale; calcolo immediato della differenza (Delta) in caso di modifiche |
 | 📋 **Guide Ufficiali di Compilazione (eTax)** | Tabelle con i codici esatti per e-Tax TI (Canton Ticino), TaxMe (BE), eTax.zh (ZH), VaudTax (VD), GeTax (GE), ecc. |
 | 🛡️ **Radar del Rischio Fiscale** | Simulazione degli algoritmi di screening cantonale (controllo di necessità per abbonamento generale FFS, corsi di formazione >15%) |

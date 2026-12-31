@@ -32,10 +32,23 @@ import swiss_tax_math
 import marginal_rate_calc
 import audit_risk_evaluator
 import etax_guide_generator
+import parse_documents
+from joint_cantons import CANTONS
+from joint_filing import generate_joint_dossier
+from personal_filing import generate_personal_dossier
 
 # ── Deliverable 1: Steuerdossier ───────────────────────────────────────────────
 def generate_steuerdossier(year: int) -> Dict[str, Any]:
     prof = user_profile.cmd_get("profile")
+    if year == 2027:
+        scan = parse_documents.scan_personal_documents(year)
+        if user_profile.personal_activity_path(year).is_file():
+            return generate_personal_dossier(year, scan=scan)
+        business_accounts = any(item["status"] == "manual_evidence" and item.get("kind") == "business_accounts"
+                                for item in scan["evidence"])
+        canton = (prof.get("address", {}).get("canton") or "").upper().strip()
+        if business_accounts or (canton in CANTONS and canton != "BE"):
+            raise ValueError("Review the 2027 personal filing with scan-personal and confirm-personal before export")
     tax = user_profile.cmd_get("tax", year)
 
     canton = (prof.get("address", {}).get("canton") or "BE").upper().strip()
@@ -46,7 +59,13 @@ def generate_steuerdossier(year: int) -> Dict[str, Any]:
     name = prof.get("personal", {}).get("name") or "Taxpayer"
     church = "ROMAN_CATHOLIC" if prof.get("religion", {}).get("church_tax_liable") else "NONE"
 
-    gross = tax.get("income", {}).get("gross_chf") or 100000.0
+    income = tax.get("income", {})
+    gross = income.get("gross_chf") or (0.0 if year >= 2027 else 100000.0)
+    filing_income = income.get("net_salary_chf")
+    income_base = gross if filing_income is None else filing_income
+    payments = tax.get("payments", {})
+    paid = payments.get("salary_withholding_chf")
+    pension = tax.get("pension", {})
     deductions = {}
     s1 = tax.get("deductions", {}).get("s1_commute_chf") or 0.0
     if s1: deductions["s1"] = s1
@@ -66,11 +85,18 @@ def generate_steuerdossier(year: int) -> Dict[str, Any]:
     ins = tax.get("deductions", {}).get("insurance_premiums_chf") or 2400.0
     bank_bal = tax.get("wealth", {}).get("bank_balance_31dec_chf") or 0.0
     sec_val = tax.get("wealth", {}).get("securities_crypto_chf") or 0.0
-    wealth = bank_bal + sec_val
+    wealth_data = tax.get("wealth", {})
+    wealth = (bank_bal + sec_val + (wealth_data.get("real_estate_value_chf") or 0)
+              - (wealth_data.get("debts_and_mortgages_chf") or 0))
+    municipality_multiplier = tax.get("municipality_multiplier")
+    municipality_note = (
+        " Die Gemeindesteuer basiert auf der Steueranlage der Stadt Bern (1,54)."
+        if canton == "BE" and year >= 2026 and municipality_multiplier is None else ""
+    )
 
     # Calculate exact tax numbers
     calc = swiss_tax_math.calculate_swiss_tax(
-        gross_income_chf=gross,
+        gross_income_chf=income_base,
         canton=canton,
         commune=commune,
         civil_status=status,
@@ -78,7 +104,13 @@ def generate_steuerdossier(year: int) -> Dict[str, Any]:
         church_tax=church,
         deductions=deductions,
         insurance_premiums_chf=ins,
-        net_wealth_chf=wealth
+        net_wealth_chf=wealth,
+        tax_year=year,
+        salary_withholding_chf=paid or 0,
+        has_pension_fund=pension.get("has_pension_fund", True),
+        net_earned_income_chf=pension.get("net_earned_income_chf"),
+        municipality_multiplier=municipality_multiplier,
+        church_multiplier=tax.get("church_multiplier"),
     )
 
     fed_tax = calc.get("federal_tax_chf", 0.0)
@@ -90,7 +122,15 @@ def generate_steuerdossier(year: int) -> Dict[str, Any]:
     taxable_inc = calc.get("taxable_income_chf", gross)
     tot_deductions = calc.get("total_deductions_chf") or sum(calc.get("itemized_deductions_chf", {}).values())
 
-    content = f"""# 🇨🇭 Steuerdossier {year} — Offizieller Steuerbericht
+    settlement = calc["settlement_balance_chf"]
+    balance_label = "Voraussichtliche Rückerstattung" if settlement < 0 else "Voraussichtlich noch zu zahlen"
+    payment_text = (
+        f"Quellensteuer auf Lohn gemäss Lohnausweis Ziffer 12 ({year}): CHF {paid:,.2f}.\n\n"
+        f"**{balance_label}: CHF {abs(settlement):,.2f}**"
+        if paid is not None else
+        f"Quellensteuer auf Lohn für {year} noch abgleichen. Die Tabelle zeigt die geschätzte Steuer vor Anrechnung."
+    )
+    content = f"""# 🇨🇭 Steuerdossier {year} — Entwurf
 
 - **Steuerpflichtige Person / Taxpayer**: {name}
 - **Wohnkanton / Canton**: {canton} ({commune})
@@ -105,7 +145,7 @@ def generate_steuerdossier(year: int) -> Dict[str, Any]:
 | Position | Betrag (CHF) |
 |---|---|
 | Bruttoeinkommen (Lohnausweis Box 1) | CHF {gross:,.2f} |
-| **Reineinkommen Baseline** | **CHF {gross:,.2f}** |
+| **Berechnungsgrundlage (Nettolohn Ziffer 11, sofern erfasst)** | **CHF {income_base:,.2f}** |
 
 ---
 
@@ -139,11 +179,15 @@ def generate_steuerdossier(year: int) -> Dict[str, Any]:
 | **GESAMTSTEUERBELASTUNG (Total Tax)** | **CHF {total_tax:,.2f}** | **100%** |
 | **Effektive Steuerquote (Effective Rate)** | **{round((total_tax/gross)*100, 2) if gross else 0}%** | |
 
+## 4. Abrechnung der bereits bezahlten Quellensteuer
+
+{payment_text}
+
 ---
-*Dieser Bericht wurde mit dem deterministischen Schweizer Steuerberechnungsmodul gemäss Art. 26 ff. DBG und kantonalem Steuergesetz erstellt.*
+*Die Berechnung dient als Schätzung.{municipality_note} Prüfen Sie das steuerbare Einkommen je Steuerhoheit sowie die amtliche Abrechnung in TaxMe.*
 """
     save_res = user_profile.cmd_save_report(year, "steuerdossier", content)
-    return {"status": "SUCCESS", "type": "steuerdossier", "path": save_res.get("path"), "content": content}
+    return {"status": "SUCCESS", "type": "steuerdossier", "path": save_res.get("path"), "content": content, "calculation": calc}
 
 # ── Deliverable 2: eTax Guide ──────────────────────────────────────────────────
 def generate_etax_guide(year: int) -> Dict[str, Any]:
@@ -280,29 +324,39 @@ def generate_tax_saving_report(year: int) -> Dict[str, Any]:
     status = prof.get("civil_status", {}).get("status") or "SINGLE"
     gross = tax.get("income", {}).get("gross_chf") or 100000.0
     s4_cur = tax.get("deductions", {}).get("s4_pillar3a_chf") or 0.0
+    pension = tax.get("pension", {})
+    s4_cap = swiss_tax_math.pillar_3a_limit_chf(year, pension.get("has_pension_fund", True), pension.get("net_earned_income_chf"))
+    s4_gap = max(0.0, s4_cap - s4_cur)
+    reform_year = swiss_tax_math.ANNUAL_RULES["homeOwnershipReformYear"]
+    reform_text = (
+        f"Der Eigenmietwert und die nach bisherigem Recht zulässigen Abzüge gelten im Steuerjahr {year} weiterhin. "
+        f"Die Reform tritt am 1. Januar {reform_year} in Kraft."
+        if year < reform_year else
+        f"Seit dem 1. Januar {reform_year} entfällt der Eigenmietwert für selbstgenutztes Wohneigentum. "
+        "Prüfen Sie die davon abhängigen Unterhalts- und Energiesparabzüge nach dem neuen Recht."
+    )
 
     # Run marginal rate calc
     try:
-        m_calc = marginal_rate_calc.calculate_marginal_tax_rate(
-            gross_income_chf=gross,
+        m_calc = marginal_rate_calc.calculate_marginal_rate(
+            annual_gross_income_chf=gross,
             canton=canton,
             civil_status=status,
-            deduction_amount_chf=7258.0 - s4_cur,
-            category="PILLAR_3A"
+            claimed_deduction_chf=s4_cur,
+            category="PILLAR_3A",
+            tax_year=year,
         )
-        marginal_pct = m_calc.get("marginal_tax_rate_percent", 28.5)
-        saved_cash = m_calc.get("cash_savings_chf", round((7258.0 - s4_cur) * 0.285, 2))
+        marginal_pct = m_calc.get("marginal_rate_pct", 28.5)
+        saved_cash = (m_calc.get("pillar_3a_analysis") or {}).get("additional_saving_if_maxed_chf", round(s4_gap * marginal_pct / 100, 2))
     except Exception:
         marginal_pct = 28.5
-        saved_cash = round((7258.0 - s4_cur) * 0.285, 2)
-
-    s4_gap = max(0.0, 7258.0 - s4_cur)
+        saved_cash = round(s4_gap * 0.285, 2)
 
     # Inter-cantonal arbitrage simulation (Stichtag 31. Dezember)
-    tax_cur = swiss_tax_math.calculate_swiss_tax(gross, canton, "Capital", status, 0).get("total_tax_chf", 0.0)
-    tax_zg = swiss_tax_math.calculate_swiss_tax(gross, "ZG", "Zug", status, 0).get("total_tax_chf", 0.0)
-    tax_sz = swiss_tax_math.calculate_swiss_tax(gross, "SZ", "Schwyz", status, 0).get("total_tax_chf", 0.0)
-    tax_zh = swiss_tax_math.calculate_swiss_tax(gross, "ZH", "Zürich", status, 0).get("total_tax_chf", 0.0)
+    tax_cur = swiss_tax_math.calculate_swiss_tax(gross, canton, "Capital", status, 0, tax_year=year)["total_tax_chf"]
+    tax_zg = swiss_tax_math.calculate_swiss_tax(gross, "ZG", "Zug", status, 0, tax_year=year)["total_tax_chf"]
+    tax_sz = swiss_tax_math.calculate_swiss_tax(gross, "SZ", "Schwyz", status, 0, tax_year=year)["total_tax_chf"]
+    tax_zh = swiss_tax_math.calculate_swiss_tax(gross, "ZH", "Zürich", status, 0, tax_year=year)["total_tax_chf"]
     diff_zg = max(0.0, tax_cur - tax_zg)
 
     content = f"""# 🇨🇭 Proaktiver Steueroptimierungsbericht {year} — 10-Dimensionen-Strategieplan
@@ -317,7 +371,7 @@ def generate_tax_saving_report(year: int) -> Dict[str, Any]:
 ## 🎯 10-Dimensionen-Steueroptimierungsradar (The Ultimate 10 Dimensions)
 
 ### 1. 🪙 Säule 3a Maximalbetrag & Gestaffelte Auszahlung
-- **Bereits einbezahlt**: CHF {s4_cur:,.2f} / Gesetzlicher Höchstbetrag 2025/2026: CHF 7'258.00
+- **Bereits einbezahlt**: CHF {s4_cur:,.2f} / Ordentlicher Höchstbetrag {year}: CHF {s4_cap:,.2f}
 - **Verbleibendes Einzahlungspotenzial**: **CHF {s4_gap:,.2f}** (Sofortige Steuerersparnis: **CHF {saved_cash:,.2f}**)
 - **Empfehlung**: Restbetrag vor dem 31. Dezember einzahlen. Eröffnen Sie 3 bis 5 getrennte 3a-Vorsorgekonten, um diese im Alter gestaffelt aufzulösen und die progressive Kapitalauszahlungssteuer massiv zu brechen!
 
@@ -325,11 +379,11 @@ def generate_tax_saving_report(year: int) -> Dict[str, Any]:
 - **Steuerhebel**: Jeder eingezahlte Franken zur Schliessung von Beitragslücken (Einkaufspotenzial gemäss PK-Ausweis) mindert das steuerbare Einkommen 1:1 zum Grenzsteuersatz von {marginal_pct:.1f}%.
 - **⚠️ 3-Jahres-Sperrfrist**: Nach einem Einkauf darf das Vorsorgeguthaben 3 Jahre lang nicht in Kapitalform bezogen werden (z.B. für Wohneigentum oder Auswanderung), sonst droht rückwirkende Aberkennung des Steuerabzugs samt Verzugszins!
 
-### 3. 🏡 Liegenschaftsunterhalt & Eigenmietwert-Reform (2026/2027 Zeitfenster)
+### 3. 🏡 Liegenschaftsunterhalt & Eigenmietwert-Reform
 - **Werterhaltend (100% abziehbar)**: Malerarbeiten, Reparaturen, Küchen-/Badersatz sind voll im Steuerjahr abzugsfähig (DBG Art. 32 Abs. 2).
 - **Energiesparmassnahmen & Verlustübertrag**: Photovoltaik, Wärmepumpen, Wärmedämmung können bei Überschreitung des Reineinkommens auf bis zu 2 Folgejahre übertragen werden.
 - **Pauschale vs. Effektiv**: In Jahren ohne Grossreparaturen die Pauschale (10% bzw. 20% des Eigenmietwerts) wählen; in Sanierungsjahren alle Handwerkerrechnungen effektiv deklarieren.
-- **⚡ Strategischer Reform-Tipp (Systemwechsel Eigenmietwert)**: Das Schweizer Parlament hat die Abschaffung des Eigenmietwerts beschlossen (geplantes Inkrafttreten 2026/2027). Mit dem Wegfall entfällt künftig auch die Abzugsfähigkeit von Unterhaltskosten auf Bundesebene! Nutzen Sie das verbleibende Zeitfenster jetzt, um anstehende Renovationen und energetische Sanierungen noch voll steuerwirksam durchzuführen!
+- **Systemwechsel Eigenmietwert**: {reform_text}
 
 ### 4. 📈 Wertschriften & Krypto-Assets (Web3)
 - **Steuerfreie private Kapitalgewinne**: Kursgewinne aus Aktien, ETFs, Bitcoin und Ethereum sind unter DBG Art. 16 Abs. 3 zu 100% steuerfrei (ESTV-Kreisschreiben).
@@ -442,20 +496,33 @@ def generate_audit_risk_report(year: int) -> Dict[str, Any]:
 # ── Master Batch Generator ─────────────────────────────────────────────────────
 def generate_all_deliverables(year: int) -> Dict[str, Any]:
     r1 = generate_steuerdossier(year)
-    r2 = generate_etax_guide(year)
+    if "zip_path" in r1:
+        r2 = {"status": "INCLUDED_IN_PERSONAL_DOSSIER", "path": r1["zip_path"]}
+        r4 = r5 = {"path": None, "status": "SKIPPED",
+                   "reason": "The legacy estimate uses annual inputs instead of reviewed activities"}
+    else:
+        r2 = generate_etax_guide(year)
+        r4 = generate_tax_saving_report(year)
+        r5 = generate_audit_risk_report(year)
     r3 = generate_fristerstreckung(year)
-    r4 = generate_tax_saving_report(year)
-    r5 = generate_audit_risk_report(year)
+
+    # 6. eCH-0196 Swiss official e-Tax statement with PDF417 barcode
+    try:
+        import ech0196_generator
+        r6 = ech0196_generator.generate_ech0196_deliverables(year)
+    except Exception as e:
+        r6 = {"status": "SKIPPED", "reason": str(e)}
 
     return {
         "status": "ALL_DELIVERABLES_GENERATED",
         "tax_year": year,
         "deliverables": {
-            "steuerdossier": {"path": r1.get("path"), "status": r1.get("status")},
+            "steuerdossier": {key: r1[key] for key in ("path", "status", "zip_path") if key in r1},
             "etax_guide": {"path": r2.get("path"), "status": r2.get("status")},
             "fristerstreckung": {"path": r3.get("path"), "status": r3.get("status")},
-            "tax_saving_report": {"path": r4.get("path"), "status": r4.get("status")},
-            "audit_risk_report": {"path": r5.get("path"), "status": r5.get("status")}
+            "tax_saving_report": {key: r4[key] for key in ("path", "status", "reason") if key in r4},
+            "audit_risk_report": {key: r5[key] for key in ("path", "status", "reason") if key in r5},
+            "ech0196_statement": {"path": r6.get("xml_path"), "xml_path": r6.get("xml_path"), "report_path": r6.get("report_path"), "status": r6.get("status")}
         },
         "report_folder": user_profile.report_dir(year)
     }
@@ -468,16 +535,23 @@ def main():
     p_all.add_argument("year", nargs="?", type=int, default=date.today().year)
 
     p_gen = sub.add_parser("generate", help="Generate a specific deliverable")
-    p_gen.add_argument("type", choices=["steuerdossier", "etax_guide", "fristerstreckung", "tax_saving", "audit_risk"])
+    p_gen.add_argument("type", choices=["steuerdossier", "etax_guide", "fristerstreckung", "tax_saving", "audit_risk",
+                                       "joint_dossier", "personal_dossier"])
     p_gen.add_argument("year", nargs="?", type=int, default=date.today().year)
 
     args = parser.parse_args()
 
     if args.cmd == "all":
-        res = generate_all_deliverables(args.year)
+        try:
+            res = generate_all_deliverables(args.year)
+        except (ValueError, OSError) as err:
+            parser.error(str(err))
     elif args.cmd == "generate":
         if args.type == "steuerdossier":
-            res = generate_steuerdossier(args.year)
+            try:
+                res = generate_steuerdossier(args.year)
+            except (ValueError, OSError) as err:
+                parser.error(str(err))
         elif args.type == "etax_guide":
             res = generate_etax_guide(args.year)
         elif args.type == "fristerstreckung":
@@ -486,6 +560,17 @@ def main():
             res = generate_tax_saving_report(args.year)
         elif args.type == "audit_risk":
             res = generate_audit_risk_report(args.year)
+        elif args.type == "joint_dossier":
+            try:
+                res = generate_joint_dossier(args.year)
+            except (ValueError, OSError) as err:
+                parser.error(str(err))
+        elif args.type == "personal_dossier":
+            try:
+                res = generate_personal_dossier(args.year)
+                res.update(type="personal_dossier", markdown_path=res["path"], path=res["zip_path"])
+            except (ValueError, OSError) as err:
+                parser.error(str(err))
     else:
         parser.print_help()
         sys.exit(1)

@@ -40,7 +40,9 @@ Werfen Sie Ihren Lohnausweis (PDF/TXT) oder Ihre Säule 3a-Bescheinigung in den 
 | Modul | Beschreibung |
 |---|---|
 | 🧮 **Deterministische Steuerberechnung** | Keine Halluzinationen oder Kopfrechnen. Präzise Tarife für alle 26 Kantone (Bund, Kanton, Gemeinde-Steuerfuss, Kirchensteuer, Vermögenssteuer) mit Schweizer 5-Rappen-Rundung |
-| 📁 **Automatische Belegerkennung** | Dokumente in `./documents/` ablegen: Liest Lohnausweis (Ziffer 1–15), Säule 3a und Bank-Saldoausweise per 31.12. automatisch ein |
+| 📁 **Automatische Belegerkennung** | Dokumente in `./documents/` ablegen: Liest Lohnausweis (Ziffer 1–15), Säule 3a, Bank-Saldoausweise per 31.12. und IBKR-Auszüge automatisch ein |
+| 📈 **Broker-Auszug & DA-1 Rückerstattung** | Automatisches Einlesen von Interactive Brokers (IBKR) CSV; Extraktion des 31.12. Wertschriftenbestands, Dividenden und US-Quellensteuer-Rückerstattung via **Formular DA-1 / R-US 164** sowie Depotgebühren (DBG Art. 32) |
+| 📑 **eCH-0196 Steuerauszug & PDF417** | Native Generierung des offiziellen Schweizer eCH-0196 v2.1 XML und PDF417 2D-Barcodes für den 1-Klick-Import in alle 26 Kantone (kostenlose Offline-Alternative zu Taxpats, spart CHF 80–300 Bankgebühren) |
 | 💰 **Echtzeit-Steuer-Dashboard & Hot-Edit** | Fortlaufende Anzeige der geschätzten Steuer und Ersparnis; sofortiger Ausweis der Steuerdifferenz (Delta) bei Anpassungen |
 | 📋 **Kantonale eTax-Ausfüllhilfe** | Generiert eine 1:1 Übertragungsliste für offizielle Steuerportale (TaxMe BE, eTax.zh, EasyTax AG, BalTax BS, eTax.zug ZG etc.) |
 | 🛡️ **Audit-Risiko-Radar** | Prüfung nach kantonalen Screening-Kriterien (Risikobasierte Fallauswahl, GA-Notwendigkeitsprüfung, Weiterbildung >15%) |

@@ -42,7 +42,9 @@ AI 会自动检测你的税务档案并主动向你提问引导（所住州与�
 | 功能模块 | 详细说明 |
 |---|---|
 | 🧮 **确定性计算引擎** | 严禁 AI 口算心算，覆盖全瑞士 26 州的联邦直接税 (IFD/DBG)、州税、市镇税 (Steuerfuss) 及财富税，法定 5 生丁 (5-Rappen) 舍入 |
-| 📁 **凭证自动识别预填** | 将工资单 (Lohnausweis PDF/TXT)、3a 凭据或银行年结单拖入 `./documents/`，AI 启动时秒读预填，直接免去 80% 提问 |
+| 📁 **凭证自动识别预填** | 将工资单 (Lohnausweis PDF/TXT)、3a 凭据、银行年结单或 IBKR 账单拖入 `./documents/`，AI 启动时秒读预填，直接免去 80% 提问 |
+| 📈 **海外券商与美股税务 (IBKR & DA-1)** | 自动结构化解析 Interactive Brokers (IBKR) CSV 交割单，提取 12.31 证券持仓市值与分红，测算 Formular DA-1 / R-US 164 美国 15% 预扣税退税额，扣除券商托管费 (DBG Art. 32) |
+| 📑 **eCH-0196 官方电子税单与条码** | 对标 `tax-pats.ch`，完全原生生成瑞士官方标准 eCH-0196 v2.1 电子税单 XML 与带 PDF417 二维条码的 `eSteuerauszug_IBKR_{year}.xml / .md`，全瑞士 26 州电子报税系统（ZHprivateTax、TaxMe、VaudTax）一键导入，免去银行 CHF 80~300 开单费 |
 | 💰 **实时税负看板与热修改** | 对话全程常驻动态税负与节税徽章；修改任何数字（如 3a 或通勤），AI 秒级反馈精准节省的 CHF 税金 |
 | 👤 **本地档案持久化** | 自动管理 `./user/profile.json` 与 `./user/tax_YYYY.json`，跨会话记忆，隐私 100% 留存本地 |
 | 🛡️ **税务局风控雷达** | 模拟州税务局初审筛选算法 (*Risikobasierte Fallauswahl*)，提前预警高危扣除（0~100 风险分，含同城虚报 GA 预警） |

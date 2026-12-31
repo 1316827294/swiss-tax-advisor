@@ -21,7 +21,8 @@ def evaluate_quellensteuer_nov(
     civil_status: str = "SINGLE",
     children_count: int = 0,
     withheld_quellensteuer_chf: Optional[float] = None,
-    additional_deductions: Optional[Dict[str, float]] = None
+    additional_deductions: Optional[Dict[str, float]] = None,
+    tax_year: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates whether a B-permit resident should apply for NOV (Ordinary Tax Assessment).
@@ -30,7 +31,8 @@ def evaluate_quellensteuer_nov(
     additional_deductions = additional_deductions or {}
 
     # Estimate default Quellensteuer paid if not provided (typical flat withholding is 12% - 18%)
-    if withheld_quellensteuer_chf is None or withheld_quellensteuer_chf <= 0:
+    withholding_is_estimated = withheld_quellensteuer_chf is None
+    if withholding_is_estimated:
         base_rate = 0.14 if canton.upper() in ["ZH", "BE", "VD", "GE"] else 0.11
         withheld_quellensteuer_chf = round(annual_gross_income_chf * base_rate, 2)
 
@@ -41,12 +43,14 @@ def evaluate_quellensteuer_nov(
         commune=commune,
         civil_status=civil_status,
         children_count=children_count,
-        deductions=additional_deductions
+        deductions=additional_deductions,
+        tax_year=tax_year,
+        salary_withholding_chf=withheld_quellensteuer_chf,
     )
     ordinary_total_tax = ordinary_calc["total_tax_chf"]
 
     # Difference: Positive = Refund (Advantage), Negative = Tax Clawback / Surcharge (Disadvantage)
-    net_difference_chf = round(withheld_quellensteuer_chf - ordinary_total_tax, 2)
+    net_difference_chf = -ordinary_calc["settlement_balance_chf"]
     is_favorable = net_difference_chf > 0
 
     recommendation = (
@@ -59,10 +63,12 @@ def evaluate_quellensteuer_nov(
 
     return {
         "status": "success",
+        "tax_year": tax_year,
         "canton": canton.upper(),
         "commune": commune,
         "gross_income_chf": annual_gross_income_chf,
         "withheld_quellensteuer_chf": withheld_quellensteuer_chf,
+        "withholding_is_estimated": withholding_is_estimated,
         "ordinary_tax_liability_chf": ordinary_total_tax,
         "net_difference_chf": net_difference_chf,
         "action": "PROCEED_WITH_NOV" if is_favorable else "RETAIN_QUELLENSTEUER",
@@ -170,6 +176,7 @@ def main():
     nov_p.add_argument("--commune", type=str, default="Capital")
     nov_p.add_argument("--deductions", type=str, default="{\"s4\": 7258}", help="JSON string of deductions")
     nov_p.add_argument("--withheld", type=float, default=None, help="Quellensteuer withheld in CHF")
+    nov_p.add_argument("--tax-year", type=int, choices=[2025, 2026, 2027])
 
     # Subcommand: franchise
     fr_p = subparsers.add_parser("franchise", help="Optimize health insurance franchise (300 vs 2500)")
@@ -192,7 +199,8 @@ def main():
             canton=args.canton,
             commune=args.commune,
             withheld_quellensteuer_chf=args.withheld,
-            additional_deductions=deds
+            additional_deductions=deds,
+            tax_year=args.tax_year,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
 
